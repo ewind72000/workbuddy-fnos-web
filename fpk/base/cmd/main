@@ -1,0 +1,683 @@
+#!/bin/bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+#
+# WorkBuddy 5.11.8 fnOS 原生 Web 版生命周期脚本。
+# 子命令：start | stop | restart | status | status-all | browser-start | browser-stop | browser-status
+#
+# 运行时复用飞牛应用中心提供的 Node.js v22（manifest 中 install_dep_apps = nodejs_v22），
+# 不在应用包内附带第二份 Node。
+#
+# 行为要点：
+#   * 数据目录为 TRIM_PKGVAR：.workbuddy/（迁移后的用户资料）、home/（daemon 的 HOME）、
+#     workspace/ 与 browser-profile/（无头 Chromium）；
+#   * 空数据库拒绝启动，必须先完成数据迁移；
+#   * 启动时不做递归 chown（只修正顶层目录）；WB_FORCE_CHOWN=1 可强制全量递归 chown；
+#   * adapter 开始监听后，再拉起仅监听环回的 headless Chromium（127.0.0.1:${WB_BROWSER_CDP_PORT:-9222}），
+#     让 CDP 客户端（任务监控、workbuddy-desktop 技能等）继续可用。
+
+set -u
+
+# ============================================================================
+# 1. 环境与常量
+# ============================================================================
+
+APP_NAME="workbuddy"
+SERVICE_PORT="${TRIM_SERVICE_PORT:-28471}"
+# MCP OAuth 回调使用的浏览器可达基址（以 /_wb 结尾）；留空则 adapter 使用自己的环回默认值。
+# fnOS 只注入 TRIM_* 变量，没有可靠的自定义环境变量注入方式，可在打包前设置该变量或改这一行。
+OAUTH_BASE="${WB_OAUTH_REDIRECT_BASE:-}"
+CDP_PORT="${WB_BROWSER_CDP_PORT:-9222}"
+CHROMIUM_BIN="${WB_BROWSER_BIN:-/usr/bin/chromium}"
+
+: "${TRIM_APPDEST:=/var/apps/${APP_NAME}/target}"
+: "${TRIM_PKGVAR:=/var/apps/${APP_NAME}/var}"
+: "${TRIM_PKGHOME:=/var/apps/${APP_NAME}/home}"
+: "${TRIM_USERNAME:=${APP_NAME}}"
+: "${TRIM_GROUPNAME:=${TRIM_USERNAME}}"
+
+export TRIM_APPDEST TRIM_PKGVAR TRIM_PKGHOME TRIM_USERNAME TRIM_GROUPNAME
+
+ADAPTER_ENTRY="${TRIM_APPDEST}/adapter/server.mjs"
+PIDFILE_ADAPTER="${TRIM_PKGVAR}/app.pid"
+PIDFILE_BROWSER="${TRIM_PKGVAR}/browser.pid"
+MAIN_LOG="${TRIM_PKGVAR}/info.log"
+BROWSER_LOG="${TRIM_PKGVAR}/logs/browser.log"
+TOKEN_PATH="${TRIM_PKGVAR}/etc/token"
+# 凭据静态加密的引导材料（旧桌面资料中的 atRestSecretKey 与开发者公钥），不随 fpk 分发；
+# 由迁移脚本放置到该位置，属主为包用户，权限 600。
+AT_REST_LOGGER_PATH="${WB_AT_REST_LOGGER:-${TRIM_PKGVAR}/etc/at-rest-logger.json}"
+BROWSER_PROFILE_DIR="${TRIM_PKGVAR}/browser-profile"
+DB_PATH="${TRIM_PKGVAR}/.workbuddy/workbuddy.db"
+
+# 进程匹配正则（ERE）：覆盖 adapter/daemon 以及它们派生的 editor_sdk / sandbox 助手。
+# 用相对应用目录的路径匹配，兼容 TRIM_APPDEST 为 /var/apps 软链、真实进程使用 /vol* 路径的情况。
+APP_PROC_PATTERN="${APP_NAME}/((target/)?adapter/(server[.]mjs|daemon-entry[.]cjs)|(target/)?runtime/.*/(editor_sdk|sandbox-center|sandbox-cli))"
+
+# ============================================================================
+# 2. 日志
+# ============================================================================
+
+log_line() {
+    printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "${MAIN_LOG}" 2>/dev/null || true
+}
+
+# 同时写入 info.log 与 fnOS 应用中心读取的临时日志文件
+fail_line() {
+    log_line "$1"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+    fi
+}
+
+# ============================================================================
+# 3. 进程与端口工具
+# ============================================================================
+
+proc_cmdline() {
+    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
+}
+
+proc_is_zombie() {
+    [ "$(cut -d' ' -f3 "/proc/$1/stat" 2>/dev/null)" = "Z" ]
+}
+
+# 进程存活且 cmdline 匹配 APP_PROC_PATTERN（ERE，与 pgrep -f 语义一致）
+proc_alive() {
+    local pid="${1:-}" cmd
+    [ -n "$pid" ] && [ -d "/proc/${pid}" ] || return 1
+    proc_is_zombie "$pid" && return 1
+    cmd="$(proc_cmdline "$pid")"
+    [ -z "$cmd" ] && return 0
+    printf '%s\n' "$cmd" | grep -Eq -- "$APP_PROC_PATTERN"
+}
+
+pid_from_file() {
+    [ -r "$1" ] || return 1
+    head -n 1 "$1" | tr -d '[:space:]'
+}
+
+list_own_pids() {
+    pgrep -f -- "$APP_PROC_PATTERN" 2>/dev/null || true
+}
+
+node_version_ok() {
+    case "$("$1" -v 2>/dev/null)" in
+        v22.*) return 0 ;;
+        *)     return 1 ;;
+    esac
+}
+
+# 定位 Node.js v22：优先 /var/apps 跨卷视图，其次旧固定路径、PATH、最后按卷通配。
+# 不硬编码 /vol1 以外的任何卷。
+locate_node() {
+    local candidate
+    for candidate in /var/apps/nodejs_v22/target/bin/node /var/apps/nodejs_v22/bin/node \
+                     /vol1/@appcenter/nodejs_v22/bin/node; do
+        if [ -x "$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    candidate="$(command -v node 2>/dev/null || true)"
+    if [ -n "$candidate" ] && [ -x "$candidate" ] && node_version_ok "$candidate"; then
+        printf '%s' "$candidate"
+        return 0
+    fi
+    for candidate in /vol*/@appcenter/nodejs_v*/bin/node; do
+        [ -x "$candidate" ] || continue
+        if node_version_ok "$candidate"; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# tcp_port_busy <port>：端口上有 TCP LISTEN 时返回 0。
+# 双通道：有 ss 时看 ss -ltn；否则/兜底解析 /proc/net/tcp{,6}（仅状态 0A 计为 LISTEN）。
+tcp_port_busy() {
+    local port="${1:-}" hex
+    case "$port" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if command -v ss >/dev/null 2>&1; then
+        if ss -ltn 2>/dev/null | awk 'NR > 1 { print $4 }' | grep -Eq "[:.]${port}\$"; then
+            return 0
+        fi
+    fi
+    hex="$(printf '%04X' "$port" 2>/dev/null)" || return 1
+    awk -v suffix=":${hex}" '$2 ~ (suffix "$") && $4 == "0A" { hit = 1 } END { exit !hit }' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
+    return 1
+}
+
+service_port_busy() {
+    tcp_port_busy "$SERVICE_PORT"
+}
+
+# 监听指定 TCP 端口的 PID 列表（尽力而为；需要 ss -p 权限，即 root 或与监听者同用户）。
+# 无 ss 或无法归因时输出为空。
+port_socket_pids() {
+    local port="$1" listing
+    command -v ss >/dev/null 2>&1 || return 0
+    if ss -ltnpH "sport = :${port}" >/dev/null 2>&1; then
+        listing="$(ss -ltnpH "sport = :${port}" 2>/dev/null)"
+    else
+        listing="$(ss -ltnp 2>/dev/null | awk -v p=":${port}" 'NR > 1 && $4 ~ (p "$") { print }')"
+    fi
+    printf '%s\n' "$listing" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+}
+
+# port_holder <port>：输出 free | self | foreign。
+# 端口在监听不等于本应用在运行：必须确认监听者能归属到自家进程。
+port_holder() {
+    local port="$1" pid pids
+    tcp_port_busy "$port" || { printf 'free'; return 0; }
+    pids="$(port_socket_pids "$port")"
+    if [ -n "$pids" ]; then
+        for pid in $pids; do
+            if proc_alive "$pid"; then
+                printf 'self'
+                return 0
+            fi
+        done
+        printf 'foreign'
+        return 0
+    fi
+    # ss 无法归因监听者（非 root）：只信任 cmdline 能匹配到的自家进程，绝不相信裸端口检查
+    if [ -n "$(list_own_pids | head -n 1)" ]; then
+        printf 'self'
+        return 0
+    fi
+    printf 'foreign'
+}
+
+# ============================================================================
+# 4. 访问令牌
+# ============================================================================
+
+token_format_ok() {
+    printf '%s' "${1:-}" | grep -Eq '^[A-Za-z0-9_-]{8,64}$'
+}
+
+random_token() {
+    tr -dc 'A-Za-z0-9_-' < /dev/urandom | head -c 32
+}
+
+# 令牌优先级：wizard_path/wizard_token > 已有 etc/token > 随机 32 位。
+# 已有令牌合法时直接沿用、不重写文件。
+token_ensure() {
+    local t="${wizard_path:-${wizard_token:-}}"
+    if [ -n "$t" ] && ! token_format_ok "$t"; then
+        log_line "wizard token is malformed (must match ^[A-Za-z0-9_-]{8,64}\$); ignoring it"
+        t=""
+    fi
+    if [ -z "$t" ] && [ -s "$TOKEN_PATH" ]; then
+        t="$(tr -d '[:space:]' < "$TOKEN_PATH" 2>/dev/null)"
+        if token_format_ok "$t"; then
+            return 0
+        fi
+        t=""
+    fi
+    if [ -z "$t" ]; then
+        t="$(random_token)"
+    fi
+    mkdir -p "$(dirname "$TOKEN_PATH")"
+    printf '%s' "$t" > "$TOKEN_PATH"
+    chmod 600 "$TOKEN_PATH" 2>/dev/null || true
+}
+
+# ============================================================================
+# 5. 工作区与所有权
+# ============================================================================
+
+# 始终使用 ${TRIM_PKGVAR}/workspace，避免 daemon 的 cwd 在多次启动/升级间漂移。
+workspace_dir() {
+    printf '%s' "${TRIM_PKGVAR}/workspace"
+}
+
+# 一次性所有权移交由 install_callback / 迁移脚本完成；启动时只修正 daemon 需要写入的顶层目录，
+# 不做递归（迁移后的资料可能有约 10 GiB 小文件，每次启动递归 chown 会非常慢）。
+# WB_FORCE_CHOWN=1 恢复全量递归 chown。
+fix_ownership() {
+    local target
+    if [ "${WB_FORCE_CHOWN:-0}" = "1" ]; then
+        log_line "WB_FORCE_CHOWN=1: recursive chown of ${TRIM_PKGVAR} (may take a while)"
+        chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${TRIM_PKGVAR}" 2>/dev/null || true
+        return 0
+    fi
+    for target in "${TRIM_PKGVAR}" "${TRIM_PKGVAR}/.workbuddy" "${TRIM_PKGVAR}/home" \
+                  "${TRIM_PKGVAR}/workspace" "${TRIM_PKGVAR}/etc" "${TRIM_PKGVAR}/log" \
+                  "${TRIM_PKGVAR}/logs" "${TRIM_PKGVAR}/data" "${BROWSER_PROFILE_DIR}"; do
+        if [ -e "$target" ]; then
+            chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$target" 2>/dev/null || true
+        fi
+    done
+    if [ -f "$TOKEN_PATH" ]; then
+        chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$TOKEN_PATH" 2>/dev/null || true
+    fi
+}
+
+# ============================================================================
+# 6. 无头 Chromium（为任务监控 / workbuddy-desktop 技能保留 CDP 9222）
+# ============================================================================
+
+browser_pid() {
+    pid_from_file "$PIDFILE_BROWSER"
+}
+
+browser_proc_alive() {
+    local pid="${1:-}" cmd
+    [ -n "$pid" ] && [ -d "/proc/${pid}" ] || return 1
+    proc_is_zombie "$pid" && return 1
+    cmd="$(proc_cmdline "$pid")"
+    printf '%s\n' "$cmd" | grep -Fq -- "user-data-dir=${BROWSER_PROFILE_DIR}"
+}
+
+# Chromium 子进程（renderer/gpu/zygote）也带同样的 --user-data-dir 标志
+browser_other_pids() {
+    pgrep -f -- "user-data-dir=${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+}
+
+browser_is_up() {
+    local pid
+    pid="$(browser_pid)"
+    if browser_proc_alive "$pid"; then
+        return 0
+    fi
+    [ -n "$(browser_other_pids | head -n 1)" ]
+}
+
+# 启动 Chromium 本体（about:blank），不把访问令牌放进 argv。
+browser_launch() {
+    local -a argv=(
+        "$CHROMIUM_BIN"
+        --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage
+        --no-first-run --no-default-browser-check --disable-background-networking --disable-sync
+        --hide-scrollbars --mute-audio --window-size=1440,900
+        --remote-debugging-address=127.0.0.1 "--remote-debugging-port=${CDP_PORT}"
+        "--user-data-dir=${BROWSER_PROFILE_DIR}" about:blank
+    )
+    if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
+        bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 &
+    else
+        runuser -u "${TRIM_USERNAME}" -- bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 &
+    fi
+    printf '%s\n' "$!" > "${PIDFILE_BROWSER}"
+}
+
+# 通过环回 CDP 的 /json/new（PUT）打开应用页；令牌只经环境变量传入，不出现在 argv。
+browser_open_tab() {
+    local node="$1" token="$2"
+    WB_BOOT_TOKEN="$token" WB_BOOT_PORT="$SERVICE_PORT" WB_BOOT_CDP="${CDP_PORT}" \
+        "$node" -e '
+const cdpPort = Number(process.env.WB_BOOT_CDP || 9222);
+const appPort = Number(process.env.WB_BOOT_PORT || 28471);
+const token = process.env.WB_BOOT_TOKEN || "";
+const appUrl = "http://127.0.0.1:" + appPort + "/" + token + "/";
+const endpoint = "http://127.0.0.1:" + cdpPort + "/json/new?" + encodeURIComponent(appUrl);
+fetch(endpoint, { method: "PUT" })
+  .then(async (res) => {
+    const body = await res.text();
+    if (!res.ok) throw new Error("HTTP " + res.status + ": " + body.slice(0, 200));
+    console.log("browser boot: opened app tab via CDP /json/new");
+  })
+  .catch((err) => {
+    console.error("browser boot: CDP navigate failed:", err.message);
+    process.exit(1);
+  });
+' >> "${BROWSER_LOG}" 2>&1
+}
+
+browser_start() {
+    local token node i
+    if browser_is_up; then
+        if tcp_port_busy "$CDP_PORT"; then
+            log_line "headless browser already running (cdp 127.0.0.1:${CDP_PORT})"
+            return 0
+        fi
+        log_line "browser: process exists but CDP port ${CDP_PORT} is not listening; restarting headless browser"
+        browser_stop
+    fi
+    if [ ! -x "$CHROMIUM_BIN" ]; then
+        log_line "browser: ERROR chromium not found or not executable: ${CHROMIUM_BIN}; CDP endpoint unavailable"
+        return 1
+    fi
+    if tcp_port_busy "$CDP_PORT"; then
+        # 端口被别人占着（旧 Electron WorkBuddy 或测试实例）时绝不假装成功
+        log_line "browser: ERROR port ${CDP_PORT} is already in use by another process (old WorkBuddy / test instance?). Stop the old app (it listens on 9222/34302/5908) or free ${CDP_PORT}, then run 'cmd/main browser-start'. CDP endpoint NOT available."
+        return 1
+    fi
+    token="$(cat "$TOKEN_PATH" 2>/dev/null)"
+    if ! token_format_ok "$token"; then
+        log_line "browser: ERROR missing/invalid token in ${TOKEN_PATH}; CDP endpoint unavailable"
+        return 1
+    fi
+    mkdir -p "${BROWSER_PROFILE_DIR}" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+    chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${BROWSER_PROFILE_DIR}" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+    chmod 700 "${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+    browser_launch
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if tcp_port_busy "$CDP_PORT"; then
+            log_line "headless browser started: cdp=127.0.0.1:${CDP_PORT} pid=$(browser_pid)"
+            node="$(locate_node 2>/dev/null || true)"
+            if [ -z "$node" ]; then
+                log_line "browser: WARNING node v22 not found; cannot open app tab via CDP (headless browser left on about:blank)"
+            elif browser_open_tab "$node" "$token"; then
+                log_line "headless browser navigated to app via CDP (token not in argv)"
+            else
+                log_line "browser: WARNING CDP /json/new navigation failed (see ${BROWSER_LOG}); monitor may see a blank tab"
+            fi
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    log_line "browser: ERROR headless chromium launched but CDP port ${CDP_PORT} is not listening within 20s (see ${BROWSER_LOG})"
+    return 1
+}
+
+browser_stop() {
+    local pid i
+    pid="$(browser_pid)"
+    if [ -n "$pid" ] && browser_proc_alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        i=0
+        while browser_proc_alive "$pid" && [ "$i" -lt 8 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if browser_proc_alive "$pid"; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "${PIDFILE_BROWSER}"
+    if [ -n "$(browser_other_pids | head -n 1)" ]; then
+        pkill -TERM -f -- "user-data-dir=${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+        sleep 1
+        pkill -KILL -f -- "user-data-dir=${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# ============================================================================
+# 7. preflight
+# ============================================================================
+
+preflight_check() {
+    # 1) 必须已有迁移后的资料库，绝不静默以空库启动
+    if [ ! -s "$DB_PATH" ]; then
+        if [ "${WB_ALLOW_EMPTY_DB:-0}" = "1" ]; then
+            log_line "WARNING: ${DB_PATH} missing but WB_ALLOW_EMPTY_DB=1 (debug only)"
+        else
+            fail_line "数据未迁移（缺少 ${DB_PATH}），拒绝空库启动；请先执行迁移脚本 migrate-workbuddy-data.sh（或设置 WB_ALLOW_EMPTY_DB=1 仅供调试）。"
+            return 1
+        fi
+    fi
+    # 1b) 凭据引导材料：缺少它则无法解开旧资料里的 $wbEncrypted 字段（登录态、MCP key）
+    if [ ! -s "$AT_REST_LOGGER_PATH" ]; then
+        log_line "WARNING: ${AT_REST_LOGGER_PATH} missing — credentials copied from the old profile cannot be unlocked; run migrate-workbuddy-data.sh (expected init file is deployed to etc/at-rest-logger.json, mode 600)."
+    fi
+    # 2) 端口被外部进程占用时拒绝启动（例如残留的测试 adapter）
+    if service_port_busy && [ "$(port_holder "$SERVICE_PORT")" != "self" ]; then
+        fail_line "端口 ${SERVICE_PORT} 已被其他进程占用（非本应用）。请先停止占用进程（例如：sudo fuser -k ${SERVICE_PORT}/tcp）后重试。"
+        return 1
+    fi
+    # 2b) CDP 端口必须空闲或由自家无头浏览器占用
+    if tcp_port_busy "$CDP_PORT" && ! browser_is_up; then
+        log_line "WARNING: CDP port ${CDP_PORT} is already in use by another process (old WorkBuddy still running?). Stop the old app (9222/34302/5908) before starting the new one; otherwise monitor / workbuddy-desktop skill will not work."
+    fi
+    return 0
+}
+
+# ============================================================================
+# 8. 生命周期：start / stop / status
+# ============================================================================
+
+start_process() {
+    local node ws token i
+
+    # 无论走哪条分支，先确认端口归属：外部监听者必须直接报错
+    if service_port_busy && [ "$(port_holder "$SERVICE_PORT")" != "self" ]; then
+        fail_line "端口 ${SERVICE_PORT} 已被其他进程占用（非本应用）。请先停止占用进程（例如：sudo fuser -k ${SERVICE_PORT}/tcp）后重试。"
+        return 1
+    fi
+
+    if status >/dev/null 2>&1; then
+        # adapter 已在运行，确保无头浏览器也起来
+        if ! browser_is_up; then
+            if ! browser_start; then
+                log_line "WARNING: adapter is running but headless browser failed to start (CDP ${CDP_PORT} unavailable); monitor / workbuddy-desktop skill will not work until 'cmd/main browser-start' succeeds"
+            fi
+        fi
+        return 0
+    fi
+
+    if ! node="$(locate_node)"; then
+        fail_line "未找到 Node.js v22 运行时。请先在飞牛应用中心安装 Node.js v22（本应用依赖 nodejs_v22）。"
+        return 1
+    fi
+    if [ ! -f "$ADAPTER_ENTRY" ]; then
+        fail_line "应用文件缺失：${ADAPTER_ENTRY}"
+        return 1
+    fi
+    preflight_check || return 1
+
+    ws="$(workspace_dir)"
+    mkdir -p "$ws" "${TRIM_PKGVAR}/etc" "${TRIM_PKGVAR}/log" "${TRIM_PKGVAR}/logs" \
+             "${TRIM_PKGVAR}/home" "${TRIM_PKGVAR}/data" "${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+    chmod 700 "${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+    token_ensure
+    token="$(cat "$TOKEN_PATH" 2>/dev/null)"
+
+    fix_ownership
+
+    log_line "Starting WorkBuddy 5.11.8: node=${node} adapter=${ADAPTER_ENTRY} workspace=${ws} port=${SERVICE_PORT} cdp=${CDP_PORT} oauth_base=${OAUTH_BASE}"
+
+    local -a adapter_env=(
+        "HOME=${TRIM_PKGVAR}/home"
+        "WB_HOME=${TRIM_PKGVAR}/home"
+        "WB_APP_DIR=${TRIM_APPDEST}/runtime"
+        "WB_RES_DIR=${TRIM_APPDEST}/runtime"
+        "WB_DATA_DIR=${TRIM_PKGVAR}"
+        "WB_WORKSPACE=${ws}"
+        "WB_AT_REST_LOGGER=${AT_REST_LOGGER_PATH}"
+        "WB_OAUTH_REDIRECT_BASE=${OAUTH_BASE}"
+        "WB_PORT=${SERVICE_PORT}"
+        "WB_TOKEN=${token}"
+        "PATH=$(dirname "$node"):/usr/local/bin:/usr/bin:/bin"
+    )
+    local -a adapter_argv=( "$node" "$ADAPTER_ENTRY" )
+    if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
+        bash -c 'cd "$1" && shift && exec env "$@"' _ "$ws" "${adapter_env[@]}" "${adapter_argv[@]}" >> "${MAIN_LOG}" 2>&1 &
+    else
+        runuser -u "${TRIM_USERNAME}" -- bash -c 'cd "$1" && shift && exec env "$@"' _ "$ws" "${adapter_env[@]}" "${adapter_argv[@]}" >> "${MAIN_LOG}" 2>&1 &
+    fi
+    printf '%s\n' "$!" > "${PIDFILE_ADAPTER}"
+
+    i=0
+    while [ "$i" -lt 55 ]; do
+        if service_port_busy; then
+            log_line "started, port ${SERVICE_PORT} listening"
+            if ! browser_start; then
+                log_line "WARNING: adapter started but headless browser failed (CDP ${CDP_PORT} unavailable, see above); monitor / workbuddy-desktop skill will not work until 'cmd/main browser-start' succeeds"
+            fi
+            return 0
+        fi
+        if ! proc_alive "$(pid_from_file "$PIDFILE_ADAPTER")"; then
+            log_line "process exited before listening"
+            return 1
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    if proc_alive "$(pid_from_file "$PIDFILE_ADAPTER")"; then
+        log_line "warning: port ${SERVICE_PORT} not listening yet, process alive"
+        if ! browser_start; then
+            log_line "WARNING: headless browser failed (CDP ${CDP_PORT} unavailable, see above)"
+        fi
+        return 0
+    fi
+    log_line "process exited and port ${SERVICE_PORT} is not listening"
+    return 1
+}
+
+# daemon 派生的子进程（CLI、MCP server、sandbox 助手）不匹配 APP_PROC_PATTERN。
+# 收集包用户名下的所有进程，外加 cmdline 带真实应用路径或浏览器 profile 的进程。
+app_orphan_pids() {
+    local real_app pids pid cmd
+    real_app="$(readlink -f "$TRIM_APPDEST" 2>/dev/null || printf '%s' "$TRIM_APPDEST")"
+    pids="$(
+        {
+            pgrep -u "${TRIM_USERNAME}" 2>/dev/null || true
+            pgrep -f -- "${real_app}/" 2>/dev/null || true
+            pgrep -f -- "user-data-dir=${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+        } | grep -E '^[0-9]+$' | sort -u
+    )"
+    for pid in $pids; do
+        [ "$pid" = "$$" ] && continue
+        [ "$pid" = "$PPID" ] && continue
+        cmd="$(proc_cmdline "$pid")"
+        [ -z "$cmd" ] && continue
+        case "$cmd" in
+            *"/cmd/main"*) continue ;;
+            *"pgrep "*|*"grep "*) continue ;;
+        esac
+        printf '%s\n' "$pid"
+    done
+}
+
+stop_process() {
+    local pid i orphans left
+    log_line "Stopping WorkBuddy ..."
+    browser_stop
+
+    pid="$(pid_from_file "$PIDFILE_ADAPTER")"
+    if [ -n "$pid" ] && proc_alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        i=0
+        while proc_alive "$pid" && [ "$i" -lt 12 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if proc_alive "$pid"; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "${PIDFILE_ADAPTER}"
+
+    # adapter 会派生 daemon；pid 文件只记录 adapter
+    if [ -n "$(list_own_pids | head -n 1)" ]; then
+        pkill -TERM -f -- "$APP_PROC_PATTERN" 2>/dev/null || true
+        sleep 1
+        pkill -KILL -f -- "$APP_PROC_PATTERN" 2>/dev/null || true
+    fi
+
+    # 清理 daemon 派生的子进程，避免孤儿进程继续占用数据库与文件
+    orphans="$(app_orphan_pids)"
+    if [ -n "$orphans" ]; then
+        log_line "cleaning daemon child processes: $(printf '%s' "$orphans" | tr '\n' ' ')"
+        # shellcheck disable=SC2086
+        kill -TERM $orphans 2>/dev/null || true
+        i=0
+        while [ -n "$(app_orphan_pids)" ] && [ "$i" -lt 6 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        left="$(app_orphan_pids)"
+        if [ -n "$left" ]; then
+            log_line "force killing leftover child processes: $(printf '%s' "$left" | tr '\n' ' ')"
+            # shellcheck disable=SC2086
+            kill -KILL $left 2>/dev/null || true
+        fi
+    fi
+
+    # 确认端口释放且没有残留进程
+    i=0
+    while { tcp_port_busy "$SERVICE_PORT" || tcp_port_busy "$CDP_PORT"; } && [ "$i" -lt 6 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if tcp_port_busy "$SERVICE_PORT"; then
+        log_line "WARNING: port ${SERVICE_PORT} still in use after stop (owner=$(port_holder "$SERVICE_PORT"))"
+    fi
+    if tcp_port_busy "$CDP_PORT"; then
+        log_line "WARNING: CDP port ${CDP_PORT} still in use after stop (not ours, e.g. old WorkBuddy)"
+    fi
+    left="$(app_orphan_pids)"
+    if [ -n "$left" ]; then
+        log_line "WARNING: processes still alive after stop: $(printf '%s' "$left" | tr '\n' ' ')"
+    else
+        log_line "stopped (port ${SERVICE_PORT} free, no ${TRIM_USERNAME} processes left)"
+    fi
+    return 0
+}
+
+status() {
+    local pid
+    # 端口在监听时必须归属本应用
+    if service_port_busy && [ "$(port_holder "$SERVICE_PORT")" != "self" ]; then
+        return 1
+    fi
+    pid="$(pid_from_file "$PIDFILE_ADAPTER")"
+    if [ -n "$pid" ] && proc_alive "$pid"; then
+        return 0
+    fi
+    if [ -n "$pid" ] && [ ! -d "/proc/${pid}" ]; then
+        rm -f "${PIDFILE_ADAPTER}"
+    fi
+    pid="$(list_own_pids | head -n 1)"
+    if [ -n "$pid" ] && proc_alive "$pid"; then
+        printf '%s' "$pid" > "${PIDFILE_ADAPTER}" 2>/dev/null || true
+        return 0
+    fi
+    # 监听者已确认归属本应用（port_holder=self），即使 pgrep 没列出来也算运行中
+    if service_port_busy; then
+        return 0
+    fi
+    return 1
+}
+
+status_all() {
+    if status; then
+        echo "adapter: running (pid $(pid_from_file "$PIDFILE_ADAPTER" 2>/dev/null), port ${SERVICE_PORT})"
+    else
+        echo "adapter: stopped (port ${SERVICE_PORT})"
+    fi
+    if browser_is_up; then
+        if tcp_port_busy "$CDP_PORT"; then
+            echo "browser: running (pid $(browser_pid 2>/dev/null), cdp 127.0.0.1:${CDP_PORT} listening)"
+        else
+            echo "browser: starting/error (pid $(browser_pid 2>/dev/null), cdp ${CDP_PORT} not listening)"
+        fi
+    else
+        echo "browser: stopped (cdp ${CDP_PORT})"
+    fi
+    if [ -s "$DB_PATH" ]; then
+        echo "data: ${DB_PATH} present"
+    else
+        echo "data: MISSING ${DB_PATH} (run migrate-workbuddy-data.sh; start will refuse)"
+    fi
+    if [ -f "$TOKEN_PATH" ]; then
+        echo "token: present in ${TOKEN_PATH} (mode $(stat -c '%a' "$TOKEN_PATH" 2>/dev/null))"
+    else
+        echo "token: missing in ${TOKEN_PATH}"
+    fi
+}
+
+# ============================================================================
+# 9. 子命令分发
+# ============================================================================
+
+case "${1:-}" in
+    start)           start_process ;;
+    stop)            stop_process ;;
+    restart)         stop_process; sleep 1; start_process ;;
+    status)          if status; then exit 0; else exit 3; fi ;;
+    status-all)      status_all ;;
+    browser-start)   browser_start ;;
+    browser-stop)    browser_stop ;;
+    browser-status)  if browser_is_up; then echo "browser: running"; exit 0; else echo "browser: stopped"; exit 3; fi ;;
+    *)               exit 1 ;;
+esac

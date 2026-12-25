@@ -1,0 +1,151 @@
+#!/bin/bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+#
+# 安装后置步骤：校验载荷完整性、恢复可执行位与符号链接、准备可写数据目录并写入访问令牌。
+# 载荷为 WorkBuddy 5.11.8（daemon 使用 node:sqlite，不含 better-sqlite3）。
+set -u
+
+APP_NAME="workbuddy"
+: "${TRIM_APPDEST:=/var/apps/${APP_NAME}/target}"
+: "${TRIM_PKGVAR:=/var/apps/${APP_NAME}/var}"
+: "${TRIM_PKGHOME:=/var/apps/${APP_NAME}/home}"
+: "${TRIM_USERNAME:=${APP_NAME}}"
+: "${TRIM_GROUPNAME:=${TRIM_USERNAME}}"
+
+RUNTIME_DIR="${TRIM_APPDEST}/runtime"
+ADAPTER_DIR="${TRIM_APPDEST}/adapter"
+TOKEN_FILE="${TRIM_PKGVAR}/etc/token"
+TOKEN_RULE='^[A-Za-z0-9_-]{8,64}$'
+
+RUNTIME_FILES=(
+    main/daemon-app-server-entry.js
+    main/daemon-bootstrap.js
+    renderer/index.html
+    package.json
+    preload/index.js
+)
+ADAPTER_FILES=( server.mjs daemon-entry.cjs shim.js )
+# daemon 通过 <resourcesPath>/app.asar.unpacked 解析随包资源，需要这 8 个符号链接
+UNPACKED_LINKS=( cli resources node_modules main preload renderer native tencent-docs )
+# cli 下的二进制（fnpack 可能丢失可执行位）
+CLI_EXECUTABLES=(
+    codebuddy cbc-prewarm codebuddy-lowmem rg sandbox-center sandbox-cli
+    sandbox-cli-gc betterleaks wb-bridge codebuddy-toybox-dispatch
+    linux-arm64 linux-x64
+)
+# 可写数据目录；故意不含 .workbuddy（见 prepare_data_dirs）
+DATA_DIRS=( data etc log logs home workspace browser-profile )
+
+# 仅写入应用中心日志文件（未提供时丢弃）
+notify() {
+    echo "$1" >> "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null || true
+}
+
+# 写入应用中心日志文件；未提供时输出到 stdout
+abort() {
+    echo "$1" > "${TRIM_TEMP_LOGFILE:-/dev/stdout}"
+    exit 1
+}
+
+token_ok() {
+    printf '%s' "${1:-}" | grep -Eq "$TOKEN_RULE"
+}
+
+# 1) 载荷完整性
+check_payload() {
+    [ -n "${TRIM_APPDEST}" ] && [ -d "$RUNTIME_DIR" ] || abort "应用文件不完整：缺少 runtime 目录"
+    local rel
+    for rel in "${RUNTIME_FILES[@]}"; do
+        [ -e "${RUNTIME_DIR}/${rel}" ] || abort "应用文件不完整：缺少 runtime/${rel}"
+    done
+    for rel in "${ADAPTER_FILES[@]}"; do
+        [ -e "${ADAPTER_DIR}/${rel}" ] || abort "应用文件不完整：缺少 adapter/${rel}"
+    done
+}
+
+# 2) 可执行位修复
+restore_exec_bits() {
+    chmod +x "${ADAPTER_DIR}/server.mjs" "${ADAPTER_DIR}/daemon-entry.cjs" 2>/dev/null || true
+    if [ -d "${RUNTIME_DIR}/cli" ]; then
+        local expr=() first=1 n
+        for n in "${CLI_EXECUTABLES[@]}"; do
+            if [ "$first" = 1 ]; then
+                expr+=( -name "$n" )
+                first=0
+            else
+                expr+=( -o -name "$n" )
+            fi
+        done
+        find "${RUNTIME_DIR}/cli" -type f \( "${expr[@]}" \) -exec chmod 755 {} + 2>/dev/null || true
+        find "${RUNTIME_DIR}/cli" -type f -path '*/prebuilds/*/spawn-helper' -exec chmod 755 {} + 2>/dev/null || true
+        find "${RUNTIME_DIR}/cli" -type f -path '*/safe-bin/*' -exec chmod 755 {} + 2>/dev/null || true
+    fi
+    find "${RUNTIME_DIR}/node_modules" -type f -name 'spawn-helper' -exec chmod 755 {} + 2>/dev/null || true
+}
+
+# 3) 保留原始 Electron 目录布局，用相对符号链接指向同级目录，不复制大目录
+link_unpacked_dirs() {
+    mkdir -p "${RUNTIME_DIR}/app.asar.unpacked" 2>/dev/null || true
+    local d link
+    for d in "${UNPACKED_LINKS[@]}"; do
+        link="${RUNTIME_DIR}/app.asar.unpacked/${d}"
+        if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+            ln -s "../${d}" "$link" 2>/dev/null || true
+        fi
+    done
+}
+
+# 4) 可写数据目录。故意不创建 .workbuddy 与空数据库：
+#    真实资料由 migrate-workbuddy-data.sh 迁入，cmd/main 在空库时拒绝启动。
+prepare_data_dirs() {
+    local d
+    for d in "${DATA_DIRS[@]}"; do
+        mkdir -p "${TRIM_PKGVAR}/${d}" 2>/dev/null || true
+    done
+    chmod 700 "${TRIM_PKGVAR}/browser-profile" 2>/dev/null || true
+}
+
+# 5) 访问令牌：wizard_path 为权威来源（ui/config 会把同一个值代入桌面入口路径 /${wizard_path}），
+#    其次沿用已有的 etc/token，最后回退到随机 32 位。
+resolve_token() {
+    local t="${wizard_path:-${wizard_token:-}}" existing
+    if [ -n "$t" ] && ! token_ok "$t"; then
+        notify "访问令牌格式不合法（需满足 ${TOKEN_RULE}），已改用自动生成的 32 位随机令牌。"
+        t=""
+    fi
+    if [ -z "$t" ] && [ -s "$TOKEN_FILE" ]; then
+        existing="$(tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null)"
+        if token_ok "$existing"; then
+            t="$existing"
+        fi
+    fi
+    if [ -z "$t" ]; then
+        t="$(tr -dc 'A-Za-z0-9_-' < /dev/urandom | head -c 32)"
+    fi
+    printf '%s' "$t" > "$TOKEN_FILE"
+    chmod 600 "$TOKEN_FILE" 2>/dev/null || true
+}
+
+# 6) 一次性所有权移交（启动时不再递归 chown）
+handover_ownership() {
+    chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${TRIM_PKGVAR}" 2>/dev/null || true
+}
+
+# Node.js v22 在 manifest 的 install_dep_apps 中声明；这里仅作诊断提示，不硬失败
+# （应用中心可能稍后才完成依赖安装）。
+warn_if_no_node() {
+    if [ -x /var/apps/nodejs_v22/target/bin/node ] || [ -x /var/apps/nodejs_v22/bin/node ] \
+        || command -v node >/dev/null 2>&1; then
+        return 0
+    fi
+    notify "提示：未检测到 Node.js v22。本应用依赖应用中心的 nodejs_v22，请确认已安装并启用。"
+}
+
+check_payload
+restore_exec_bits
+link_unpacked_dirs
+prepare_data_dirs
+resolve_token
+handover_ownership
+warn_if_no_node
+exit 0

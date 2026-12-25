@@ -1,0 +1,17 @@
+#!/bin/bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+#
+# 卸载后置步骤：确保不残留 adapter / daemon / 无头 Chromium 进程占用端口，并移除 pid 文件。
+set -u
+
+: "${TRIM_PKGVAR:=/var/apps/workbuddy/var}"
+
+for pattern in '/@appcenter/workbuddy/' '/var/apps/workbuddy/' 'workbuddy/browser-profile'; do
+    for pid in $(pgrep -f "$pattern" 2>/dev/null || true); do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+done
+
+rm -f "${TRIM_PKGVAR}/app.pid" "${TRIM_PKGVAR}/browser.pid" \
+      "/var/apps/workbuddy/var/app.pid" "/var/apps/workbuddy/var/browser.pid" 2>/dev/null || true
+exit 0

@@ -1,0 +1,28 @@
+#!/bin/bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+#
+# 配置后置步骤：校验设置向导里填写的访问令牌并持久化到 etc/token。
+set -u
+
+APP_NAME="workbuddy"
+: "${TRIM_PKGVAR:=/var/apps/${APP_NAME}/var}"
+: "${TRIM_USERNAME:=${APP_NAME}}"
+: "${TRIM_GROUPNAME:=${TRIM_USERNAME}}"
+
+TOKEN_DIR="${TRIM_PKGVAR}/etc"
+TOKEN_FILE="${TOKEN_DIR}/token"
+TOKEN_RULE='^[A-Za-z0-9_-]{8,64}$'
+
+TOKEN="${wizard_path:-${wizard_token:-}}"
+[ -n "$TOKEN" ] || exit 0
+
+if ! printf '%s' "$TOKEN" | grep -Eq "$TOKEN_RULE"; then
+    echo "访问令牌格式不合法（需满足 ${TOKEN_RULE}），未保存。" > "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null || true
+    exit 0
+fi
+
+mkdir -p "$TOKEN_DIR"
+printf '%s' "$TOKEN" > "$TOKEN_FILE"
+chmod 600 "$TOKEN_FILE" 2>/dev/null || true
+chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$TOKEN_DIR" 2>/dev/null || true
+exit 0

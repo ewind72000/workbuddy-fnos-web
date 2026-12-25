@@ -1,0 +1,4 @@
+#!/bin/bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+# 配置前置步骤：无需处理，令牌持久化在 config_callback 中完成。
+exit 0

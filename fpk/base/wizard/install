@@ -1,0 +1,24 @@
+[
+  {
+    "stepTitle": "访问令牌（WorkBuddy 5.11.8 原生 Web 版）",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "本应用以独立用户 workbuddy 在 NAS 上运行 WorkBuddy 5.11.8 服务端（端口 28471），浏览器或飞牛桌面可直接打开完整工作台；它与旧版桌面串流（端口 34302）互不影响，可以同时安装。\n\n访问令牌是进入工作台的唯一凭证：请填写一串 32 位随机字符（只含 A-Z a-z 0-9 _ -），不要使用容易猜到的测试串（如 testtoken12345678），并把令牌记入密码管理器。安装后飞牛桌面图标会自动携带该令牌（http://<NAS地址>:28471/<令牌>/），平时无需手动输入；如需更换，可在本应用的「设置」里修改后重启应用，或查看应用数据目录下的 etc/token 文件。\n\n首次启动前请先完成数据迁移（否则会拒绝空库启动）；本应用依赖飞牛应用中心的 Node.js v22，应用中心会按 manifest 的 install_dep_apps 声明自动安装/启用。"
+      },
+      {
+        "type": "tips",
+        "helpText": "生成 32 位随机令牌（任选一种在电脑上执行）：\n  Linux / NAS：LC_ALL=C tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c 32; echo\n  Python：python3 -c \"import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits+'-_') for _ in range(32)))\"\n  任意密码管理器生成 32 位随机字母数字串亦可。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_path",
+        "label": "访问令牌（32 位随机串）",
+        "rules": [
+          { "required": true, "message": "请填写访问令牌（32 位随机串，含 A-Z a-z 0-9 _ -）" },
+          { "pattern": "^[A-Za-z0-9_-]{8,64}$", "message": "只能使用 8-64 位字母、数字、下划线或中划线（建议 32 位随机串，避免 URL 特殊字符）" }
+        ]
+      }
+    ]
+  }
+]

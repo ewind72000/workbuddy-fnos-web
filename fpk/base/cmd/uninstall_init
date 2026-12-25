@@ -1,0 +1,4 @@
+#!/bin/bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+# 卸载前置步骤：应用中心会先停止应用；数据保留由卸载向导与系统（TRIM_PKGVAR）处理。
+exit 0

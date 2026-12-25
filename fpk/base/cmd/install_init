@@ -1,0 +1,4 @@
+#!/bin/bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+# 安装前置步骤：此时应用目录尚不存在，无需停止任何进程。
+exit 0

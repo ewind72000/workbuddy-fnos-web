@@ -1,0 +1,20 @@
+[
+  {
+    "stepTitle": "访问令牌",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "在此修改访问令牌。保存后 fnOS 会用新值重新生成桌面入口 URL，必须重启 WorkBuddy 才会生效（服务端与随服务启动的无头浏览器都会切换到新令牌）。建议使用 32 位随机串（A-Z a-z 0-9 _ -），修改后记得同步更新密码管理器。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_path",
+        "label": "访问令牌（32 位随机串）",
+        "rules": [
+          { "required": true, "message": "访问令牌不能为空" },
+          { "pattern": "^[A-Za-z0-9_-]{8,64}$", "message": "请使用 8-64 位字母、数字、下划线或中划线" }
+        ]
+      }
+    ]
+  }
+]

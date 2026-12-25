@@ -1,0 +1,8 @@
+#!/bin/bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+#
+# 仅监听环回的 headless Chromium 独立启动器（CDP 9222）。
+# 用法：wb-browser-start [start|stop|status]
+# 等价于：bash /var/apps/workbuddy/cmd/main browser-start|browser-stop|browser-status
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+exec bash "${SCRIPT_DIR}/main" "browser-${1:-start}"

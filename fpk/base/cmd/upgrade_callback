@@ -1,0 +1,122 @@
+#!/bin/bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+#
+# 升级后置步骤：重新校验载荷并修复权限与符号链接；TRIM_PKGVAR 中的用户数据保持不变。
+set -u
+
+APP_NAME="workbuddy"
+: "${TRIM_APPDEST:=/var/apps/${APP_NAME}/target}"
+: "${TRIM_PKGVAR:=/var/apps/${APP_NAME}/var}"
+: "${TRIM_USERNAME:=${APP_NAME}}"
+: "${TRIM_GROUPNAME:=${TRIM_USERNAME}}"
+
+RUNTIME_DIR="${TRIM_APPDEST}/runtime"
+ADAPTER_DIR="${TRIM_APPDEST}/adapter"
+TOKEN_FILE="${TRIM_PKGVAR}/etc/token"
+TOKEN_RULE='^[A-Za-z0-9_-]{8,64}$'
+
+RUNTIME_FILES=(
+    main/daemon-app-server-entry.js
+    main/daemon-bootstrap.js
+    renderer/index.html
+    package.json
+    preload/index.js
+)
+ADAPTER_FILES=( server.mjs daemon-entry.cjs shim.js )
+UNPACKED_LINKS=( cli resources node_modules main preload renderer native tencent-docs )
+CLI_EXECUTABLES=(
+    codebuddy cbc-prewarm codebuddy-lowmem rg sandbox-center sandbox-cli
+    sandbox-cli-gc betterleaks wb-bridge codebuddy-toybox-dispatch
+    linux-arm64 linux-x64
+)
+DATA_DIRS=( data etc log logs home workspace browser-profile )
+
+abort() {
+    echo "$1" > "${TRIM_TEMP_LOGFILE:-/dev/stdout}"
+    exit 1
+}
+
+token_ok() {
+    printf '%s' "${1:-}" | grep -Eq "$TOKEN_RULE"
+}
+
+# 1) 载荷完整性与安装时一致
+check_payload() {
+    [ -d "$RUNTIME_DIR" ] || abort "应用文件不完整：缺少 runtime 目录"
+    local rel
+    for rel in "${RUNTIME_FILES[@]}"; do
+        [ -e "${RUNTIME_DIR}/${rel}" ] || abort "应用文件不完整：缺少 runtime/${rel}"
+    done
+    for rel in "${ADAPTER_FILES[@]}"; do
+        [ -e "${ADAPTER_DIR}/${rel}" ] || abort "应用文件不完整：缺少 adapter/${rel}"
+    done
+}
+
+# 2) 可执行位
+restore_exec_bits() {
+    [ -f "${ADAPTER_DIR}/server.mjs" ] && chmod +x "${ADAPTER_DIR}/server.mjs" 2>/dev/null || true
+    [ -f "${ADAPTER_DIR}/daemon-entry.cjs" ] && chmod +x "${ADAPTER_DIR}/daemon-entry.cjs" 2>/dev/null || true
+    if [ -d "${RUNTIME_DIR}/cli" ]; then
+        local expr=() first=1 n
+        for n in "${CLI_EXECUTABLES[@]}"; do
+            if [ "$first" = 1 ]; then
+                expr+=( -name "$n" )
+                first=0
+            else
+                expr+=( -o -name "$n" )
+            fi
+        done
+        find "${RUNTIME_DIR}/cli" -type f \( "${expr[@]}" \) -exec chmod 755 {} + 2>/dev/null || true
+        find "${RUNTIME_DIR}/cli" -type f -path '*/prebuilds/*/spawn-helper' -exec chmod 755 {} + 2>/dev/null || true
+        find "${RUNTIME_DIR}/cli" -type f -path '*/safe-bin/*' -exec chmod 755 {} + 2>/dev/null || true
+    fi
+    find "${RUNTIME_DIR}/node_modules" -type f -name 'spawn-helper' -exec chmod 755 {} + 2>/dev/null || true
+}
+
+# 3) app.asar.unpacked 的 8 个符号链接
+link_unpacked_dirs() {
+    mkdir -p "${RUNTIME_DIR}/app.asar.unpacked" 2>/dev/null || true
+    local d link
+    for d in "${UNPACKED_LINKS[@]}"; do
+        link="${RUNTIME_DIR}/app.asar.unpacked/${d}"
+        if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+            ln -s "../${d}" "$link" 2>/dev/null || true
+        fi
+    done
+}
+
+# 4) 数据目录（不触碰 .workbuddy 与数据库）
+prepare_data_dirs() {
+    local d
+    for d in "${DATA_DIRS[@]}"; do
+        mkdir -p "${TRIM_PKGVAR}/${d}" 2>/dev/null || true
+    done
+    chmod 700 "${TRIM_PKGVAR}/browser-profile" 2>/dev/null || true
+}
+
+# 5) 令牌：优先保留已有 etc/token，仅在提供合法 wizard_path 时覆盖；都不可用时生成随机 32 位
+keep_or_update_token() {
+    local t="${wizard_path:-${wizard_token:-}}" existing
+    if [ -n "$t" ] && ! token_ok "$t"; then
+        t=""
+    fi
+    if [ -z "$t" ] && [ -s "$TOKEN_FILE" ]; then
+        existing="$(tr -d '[:space:]' < "$TOKEN_FILE" 2>/dev/null)"
+        if token_ok "$existing"; then
+            t="$existing"
+        fi
+    fi
+    if [ -z "$t" ]; then
+        t="$(tr -dc 'A-Za-z0-9_-' < /dev/urandom | head -c 32)"
+    fi
+    printf '%s' "$t" > "$TOKEN_FILE"
+    chmod 600 "$TOKEN_FILE" 2>/dev/null || true
+}
+
+check_payload
+restore_exec_bits
+link_unpacked_dirs
+prepare_data_dirs
+keep_or_update_token
+chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${TRIM_PKGVAR}" 2>/dev/null || true
+exit 0

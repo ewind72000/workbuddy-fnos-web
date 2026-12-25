@@ -1,0 +1,15 @@
+# 构建产物与中间目录
+build/
+dist/
+*.fpk
+
+# 运行时产物
+*.log
+*.pid
+*.tmp
+__pycache__/
+*.pyc
+
+# 本地配置与备份
+*.bak-pathrewrite
+.env
