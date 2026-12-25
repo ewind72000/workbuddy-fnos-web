@@ -165,7 +165,7 @@ sudo bash scripts/rollback-workbuddy.sh --restore-rewrite-backup <备份目录> 
 | `mock_oauth_mcp.py` | 标准库实现的 mock OAuth 2.1 + MCP 服务 |
 | `make_fake_session.mjs` | 生成假会话与自包含 at-rest 引导材料 |
 | `ws_rpc.mjs` / `ws_rpc_tailscale.mjs` / `ws_probe.mjs` | 经 `/_wb/ws` 调用守护进程 RPC 的命令行客户端与探针 |
-| `pilot_mcp.py` / `dryrun_env.py` / `external_probe*.py` | MCP 列表、OAuth 基址日志查看与外部 OAuth 元数据/DC R 探测 |
+| `pilot_mcp.py` / `dryrun_env.py` / `external_probe*.py` | MCP 列表、OAuth 基址日志查看与外部 OAuth 元数据/DCR 探测 |
 
 ## 已知限制与升级
 
