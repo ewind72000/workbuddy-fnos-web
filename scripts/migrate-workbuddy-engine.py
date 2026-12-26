@@ -132,10 +132,12 @@ def _allow(mode, uid, gid, groups, st):
     return bool(mode & 0o004)
 
 
-def readable_by(uid, gid, groups, path, directory=False):
-    """Best-effort POSIX permission check for a service identity."""
-    if uid == 0:
-        return True
+def _legacy_mode_check(uid, gid, groups, path, directory=False):
+    """Mode-bit simulation fallback (only used when identity cannot be assumed).
+
+    fnOS volumes use custom ACL semantics (``trimacl``), so this simulation
+    can both over-deny and over-allow; prefer ``readable_by``'s real access probe.
+    """
     path = os.path.normpath(path)
     cur = path
     try:
@@ -153,6 +155,48 @@ def readable_by(uid, gid, groups, path, directory=False):
         return True
     except OSError:
         return False
+
+
+def readable_by(uid, gid, groups, path, directory=False):
+    """Probe real kernel access for a service identity (POSIX + ACLs).
+
+    Do not emulate permission bits: fnOS mounts use ``trimacl``, where the
+    effective access can differ from ``st_mode`` (e.g. mode-000 ``/vol2`` is
+    still traversable).  When running as the target identity, call
+    ``os.access`` directly; when root, drop credentials in a forked child and
+    probe there.  If neither identity applies (e.g. unprivileged tests with a
+    different configured service user), fall back to the mode-bit simulation.
+    """
+    if uid == 0:
+        return True
+    mode = (os.R_OK | os.X_OK) if directory else os.R_OK
+    euid = os.geteuid()
+    path = os.path.normpath(path)
+    if euid == uid:
+        if gid == os.getgid() or gid in set(os.getgroups()):
+            try:
+                return os.access(path, mode)
+            except OSError:
+                return False
+    if euid != 0:
+        return _legacy_mode_check(uid, gid, groups, path, directory)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setgroups(sorted(set(groups)))
+            os.setgid(gid)
+            os.setuid(uid)
+            ok = os.access(path, mode)
+        except Exception:
+            ok = False
+        os._exit(0 if ok else 1)
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            break
+        except InterruptedError:
+            continue
+    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
 
 
 def chown_tree(path, uid, gid, skip=None, errors=None):
@@ -387,6 +431,74 @@ def ancestor_pids():
     return out
 
 
+def proc_argv(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            parts = fh.read().split(b"\0")
+        return [p.decode("utf-8", "replace") for p in parts if p]
+    except OSError:
+        return []
+
+
+def old_process_match(argv, exe, src, src_owner, proc_uid):
+    """True only for the old WorkBuddy app/runtime processes.
+
+    Never match by "home path appears in cmdline/cwd": that used to catch
+    unrelated shells, mihomo, fndesk, dbus, DSH and its Node children.  Match
+    the executable / script entry point instead; /opt/WorkBuddy may belong to
+    another user, so ownership must equal the source home owner.
+    """
+    if src_owner is not None and proc_uid is not None and proc_uid != src_owner:
+        return False
+    exe = exe or ""
+    argv = argv or []
+    a0 = argv[0] if argv else ""
+    a1 = argv[1] if len(argv) > 1 else ""
+    if exe.startswith("/opt/WorkBuddy/") or exe == "/usr/bin/workbuddy":
+        return True
+    if a0.startswith("/opt/WorkBuddy/") or a0 == "/usr/bin/workbuddy":
+        return True
+    if a1.startswith("/opt/WorkBuddy/"):
+        return True
+    # WorkBuddy bundled node under ~/.workbuddy/binaries running its own tree
+    if exe.startswith(src + "/.workbuddy/binaries/") and any(
+            a.startswith("/opt/WorkBuddy/") or a.startswith(src + "/.workbuddy/")
+            for a in argv[1:]):
+        return True
+    # Old launcher/control scripts (only when run as a script, not embedded
+    # in an arbitrary shell command line)
+    if a1 in (src + "/workbuddy/restart-workbuddy.sh",
+              src + "/workbuddy/workbuddy_browser_ctl.sh",
+              src + "/workbuddy/workbuddy-web_1.sh"):
+        return True
+    return False
+
+
+def new_process_match(argv, exe, target):
+    """True only for processes belonging to the installed new app."""
+    exe = exe or ""
+    argv = argv or []
+    prefixes = ["/var/apps/workbuddy/", "/vol2/@appcenter/workbuddy/"]
+    if target:
+        prefixes.append(target.rstrip("/") + "/")
+    if any(exe.startswith(p) for p in prefixes):
+        return True
+    if argv and any(argv[0].startswith(p) for p in prefixes):
+        return True
+    # Script path in argv[1] only counts for interpreters, not for tools
+    # that merely read/scan a path (grep/cat/ls/...).
+    interp = os.path.basename(argv[0]) if argv else ""
+    if interp in ("bash", "sh", "dash", "node", "nodejs", "python3", "python",
+                  "runuser", "env"):
+        if len(argv) > 1 and any(argv[1].startswith(p) for p in prefixes):
+            return True
+    for a in argv:
+        for p in prefixes:
+            if a.startswith("--user-data-dir=" + p) or a.startswith("--database=" + p):
+                return True
+    return False
+
+
 def scan_processes(cfg):
     src = cfg["source_home"].rstrip("/")
     target = cfg["target_data"].rstrip("/")
@@ -405,8 +517,8 @@ def scan_processes(cfg):
         pid = int(name)
         if pid in skip:
             continue
-        cmd = proc_cmdline(pid)
-        cwd = proc_cwd(pid)
+        argv = proc_argv(pid)
+        cmd = " ".join(argv)
         try:
             exe = os.readlink(f"/proc/{pid}/exe")
         except OSError:
@@ -417,15 +529,10 @@ def scan_processes(cfg):
             proc_uid = os.stat(f"/proc/{pid}").st_uid
         except OSError:
             proc_uid = None
-        hay = " ".join((cmd, cwd, exe))
-        is_old_opt = ("/opt/WorkBuddy" in hay and
-                      (src_owner is None or proc_uid == src_owner))
-        if (src and (src in hay)) or is_old_opt or "restart-workbuddy" in hay:
+        if old_process_match(argv, exe, src, src_owner, proc_uid):
             old.append({"pid": pid, "cmd": cmd[:500]})
             continue
-        if ("/var/apps/workbuddy" in hay or "/vol2/@appcenter/workbuddy" in hay or
-                (target and target in hay) or
-                "migrate-workbuddy" in hay):
+        if new_process_match(argv, exe, target):
             new.append({"pid": pid, "cmd": cmd[:500]})
     return old, new
 
@@ -793,6 +900,33 @@ def copy_dest(cfg, src):
     return os.path.join(cfg["target_data"], "external", f"{base}-{h}")
 
 
+def home_symlink_aliases(src, source_home):
+    """Return paths under source_home that resolve to *src* via top-level symlinks.
+
+    The old home often contains symlinks (e.g. WorkBuddy-restored-2026-12-19)
+    pointing at restored trees kept in another user's directory.  Data files
+    reference both the real path and the symlinked path.  When copying the real
+    tree, rewrite the symlinked prefix to the same copy as well.
+    """
+    out = []
+    try:
+        names = sorted(os.listdir(source_home))
+    except OSError:
+        return out
+    real_src = os.path.realpath(src)
+    for name in names:
+        p = os.path.join(source_home, name)
+        if not os.path.islink(p):
+            continue
+        rp = os.path.realpath(p)
+        if not os.path.isdir(rp):
+            continue
+        if real_src == rp or inside(real_src, rp):
+            rel = os.path.relpath(real_src, rp)
+            out.append(p if rel == "." else os.path.join(p, rel))
+    return out
+
+
 def build_extra_mappings(cfg, pairs, copy_actions):
     maps = []
     if cfg["layout"] == "data":
@@ -811,6 +945,8 @@ def build_extra_mappings(cfg, pairs, copy_actions):
         maps.append((old, new))
     for a in copy_actions or []:
         maps.append((a["src"], a["dst"]))
+        for alias in home_symlink_aliases(a["src"], cfg["source_home"]):
+            maps.append((alias, a["dst"]))
     return maps
 
 

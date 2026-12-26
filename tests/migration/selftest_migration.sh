@@ -150,4 +150,41 @@ diff = r["rewrite"].get("prompt_diff")
 assert diff and os.path.exists(diff) and (os.stat(diff).st_mode & 0o777) == 0o600
 print("include/rewrite assertions OK")
 PY
+echo "== 6) process classification regression =="
+python3 - "$ENGINE" <<'PYTEST'
+import importlib.util, sys, os
+spec = importlib.util.spec_from_file_location("wb_mig_engine", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+src, tgt = "/home/ewind72000", "/vol2/@appdata/workbuddy"
+# old positives
+assert m.old_process_match(["/opt/WorkBuddy/workbuddy", "--type=zygote"], "/opt/WorkBuddy/workbuddy", src, 1000, 1000)
+assert m.old_process_match(["/usr/bin/workbuddy", "--no-sandbox"], "/opt/WorkBuddy/workbuddy", src, 1000, 1000)
+assert m.old_process_match([src + "/.workbuddy/binaries/node/versions/22/bin/node", "/opt/WorkBuddy/resources/x.cjs"], "/opt/WorkBuddy/resources/runtime/node/bin/node", src, 1000, 1000)
+assert m.old_process_match(["bash", src + "/workbuddy/restart-workbuddy.sh", "restart"], "/bin/bash", src, 1000, 1000)
+# old negatives (unrelated DSH / proxy / shell that merely mentions paths)
+assert not m.old_process_match(["node", "/vol2/@appcenter/nodejs_v22/bin/dsh", "web", "--patch", src + "/.dsh-go/agents/dsh/hive.yml"], "/vol2/@appcenter/nodejs_v22/bin/node", src, 1000, 1000)
+assert not m.old_process_match(["node", src + "/.dsh-go/host/run.mjs", "--port", "0"], "/vol2/@appcenter/nodejs_v22/bin/node", src, 1000, 1000)
+assert not m.old_process_match([src + "/clashctl/bin/mihomo", "-d", src + "/clashctl/resources"], src + "/clashctl/bin/mihomo", src, 1000, 1000)
+assert not m.old_process_match(["/usr/bin/python3", "/vol1/@appcenter/fndesk/gateway/multiplex-proxy.py"], "/usr/bin/python3", src, 1000, 1000)
+assert not m.old_process_match(["bash", "-c", "grep /opt/WorkBuddy/workbuddy /tmp/x"], "/usr/bin/bash", src, 1000, 1000)
+assert not m.old_process_match(["ssh", "-i", "key", "user@host"], "/usr/bin/ssh", src, 1000, 1000)
+assert not m.old_process_match(["/opt/WorkBuddy/workbuddy", "--type=zygote"], "/opt/WorkBuddy/workbuddy", src, 1000, 1001)
+# new positives / negatives
+assert m.new_process_match(["bash", "/var/apps/workbuddy/cmd/main", "start"], "/usr/bin/bash", tgt)
+assert m.new_process_match(["node", "/vol2/@appcenter/workbuddy/adapter/server.mjs"], "node", tgt)
+assert m.new_process_match(["/usr/bin/chromium", "--user-data-dir=/var/apps/workbuddy/home/.chromium"], "/usr/bin/chromium", tgt)
+assert not m.new_process_match(["grep", "/vol2/@appcenter/workbuddy/x"], "/usr/bin/grep", tgt)
+assert not m.new_process_match(["cat", "/var/apps/workbuddy/cmd/main"], "/usr/bin/cat", tgt)
+# home symlink alias -> copied external root mapping
+import tempfile
+with tempfile.TemporaryDirectory() as td:
+    home = os.path.join(td, "home"); ext = os.path.join(td, "extroot", "sub")
+    os.makedirs(home); os.makedirs(ext)
+    os.symlink(os.path.join(td, "extroot"), os.path.join(home, "Restored-X"))
+    cfg = {"layout": "home", "source_home": home, "maps": []}
+    dstp = os.path.join(td, "target", "external", "sub-12345678")
+    maps = m.build_extra_mappings(cfg, [], [{"src": ext, "dst": dstp}])
+    assert (ext, dstp) in maps and (os.path.join(home, "Restored-X", "sub"), dstp) in maps, maps
+print("process classification assertions OK")
+PYTEST
 echo "ALL MIGRATION SELFTEST PASSED"
