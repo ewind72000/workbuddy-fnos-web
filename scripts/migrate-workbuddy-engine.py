@@ -1998,6 +1998,14 @@ def chown_and_secure(cfg, pairs, copy_actions, state):
     for dst in installed:
         if os.path.lexists(dst):
             chown_tree(dst, uid, gid, errors=errors)
+    # Legacy snapshots can have owner-less modes (e.g. 000); normalize after chown.
+    for p in pairs:
+        root = os.path.join(D, p["dst"])
+        if os.path.lexists(root):
+            ensure_owner_access_tree(root, errors)
+    for dst in installed:
+        if os.path.lexists(dst):
+            ensure_owner_access_tree(dst, errors)
     at_rest_path = os.path.join(D, AT_REST_REL)
     if os.path.lexists(at_rest_path):
         try:
@@ -2016,6 +2024,45 @@ def chown_and_secure(cfg, pairs, copy_actions, state):
     if not readable_by(uid, gid, groups, D, True):
         raise MigrationError(f"目标数据目录对服务用户不可读/不可进入: {D}")
     return {"chowned": True, "credentials_600": True}
+
+
+def ensure_owner_access_tree(root, errors=None):
+    """Add owner read (files) / r-x (dirs) bits where legacy data had mode 000.
+
+    Some old WorkBuddy snapshots (e.g. .workbuddy/file-history/*/@v2) are
+    stored with mode 000 even though the app user owns them; after chown the
+    service user still cannot read them.  Normalize only the owner bits and
+    preserve every other mode bit.
+    """
+    fixed = 0
+    if not os.path.lexists(root) or os.path.islink(root):
+        return fixed
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames
+                       if not os.path.islink(os.path.join(dirpath, d))]
+        for path in [dirpath] + [os.path.join(dirpath, n) for n in
+                                 list(dirnames) + list(filenames)]:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                need = 0o500
+            elif stat.S_ISREG(st.st_mode):
+                need = 0o400
+            else:
+                continue
+            mode = stat.S_IMODE(st.st_mode)
+            if (mode & need) != need:
+                try:
+                    os.chmod(path, mode | need)
+                    fixed += 1
+                except OSError as exc:
+                    if errors is not None:
+                        errors.append(f"chmod {path}: {exc}")
+    return fixed
 
 
 def tree_access_check(cfg, roots):

@@ -725,9 +725,10 @@ def validate_db_content(db_path):
                     if len(out["issues"]) < 50:
                         out["issues"].append(
                             f"automations.cwds rowid={rowid} not list: {type(val).__name__}")
+        # NOTE: migration_meta.value is a generic KV column; its rows may be
+        # JSON containers OR plain scalars (ints/strings) such as schema numbers.
         for table, col in (
                 ("local_skills", "meta_json"),
-                ("migration_meta", "value"),
                 ("automation_delivery_outbox", "payload_json"),
                 ("automation_runs", "runs_json"),
                 ("automations", "cwds")):

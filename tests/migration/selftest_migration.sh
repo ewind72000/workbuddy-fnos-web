@@ -81,6 +81,7 @@ db.execute("INSERT INTO local_skills VALUES (?,?,?)",
 db.execute("INSERT INTO migration_meta VALUES (?,?)", ("migrated", json.dumps({
     "sourcePath": claw, "targetPath": os.path.join(home, ".workbuddy", "app", "x"),
     "sourceDir": os.path.join(wb, "workspace")})))
+db.execute("INSERT INTO migration_meta VALUES (?,?)", ("counter", "42"))
 db.execute("INSERT INTO workspace_trust_decisions VALUES (?)", (os.path.join(wb, "app"),))
 db.commit(); db.close()
 json.dump({"logger": {"path": "fixture"}}, open(at_rest, "w"))
@@ -109,6 +110,7 @@ assert db.execute("select cwd from sessions").fetchone()[0].startswith(target + 
 assert db.execute("select path from workspaces").fetchone()[0].startswith(target + "/")
 assert json.loads(db.execute("select runs_json from automation_runs").fetchone()[0])["cwd"].startswith(target + "/")
 assert os.stat(os.path.join(target, ".workbuddy/.credentials.json")).st_mode & 0o777 == 0o600
+assert db.execute("select value from migration_meta where key='counter'").fetchone()[0] == "42"
 st = json.load(open(os.path.join(target, "home/.config/WorkBuddy/settings.json")))
 assert st["cwd"].startswith(target + "/")
 assert st["note"] == "用户正文保持原样"
