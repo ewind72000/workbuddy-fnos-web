@@ -130,6 +130,12 @@ def build_map(root: str, res_root: str, home_prefix=None, extra_mappings=None):
         (f"local-file://local{old}", f"local-file://local{new}")
         for old, new in list(m)
     )
+    # Icons in skills caches also use the RFC 8089 form local-file:///home/...
+    m.extend(
+        (f"local-file://{old}", f"local-file://{new}")
+        for old, new in list(m)
+        if not old.startswith("local-file://")
+    )
     for old, new in extra_mappings or []:
         old = str(old).rstrip("/")
         new = str(new).rstrip("/")
@@ -226,43 +232,42 @@ def rewrite_embedded_str(value, mapping) -> tuple[str, bool]:
     return value, changed
 
 
-def rewrite_json_containers(value, mapping):
-    """Deep traversal for keys that are NOT path-whitelisted (P2-14).
+def rewrite_json_value(value, mapping, embedded=False):
+    """Return (new_value, changed_count).
 
-    Only recurses into nested dict/list containers so that a whitelisted key
-    buried deeper (e.g. {"meta": {"cwd": "/home/..."}}) is still rewritten.
-    Bare strings inside non-whitelisted containers are left untouched to avoid
-    rewriting user content.
+    String values are treated as paths when they start with a known old prefix
+    (whitelisting keys was too narrow: dict keys, "id" siblings, skill icon URLs
+    with local-file:///home/... and prompt-var path values were left behind).
+    For generated prompt-variable caches, embedded occurrences inside prompt
+    text are rewritten too (embedded=True); ordinary user content is untouched
+    unless the whole string is a path prefix.
     """
-    if isinstance(value, list):
-        total = 0
-        out = []
-        for item in value:
-            if isinstance(item, (dict, list)):
-                nv, n = rewrite_json_containers(item, mapping)
-            elif isinstance(item, str) and item.startswith("workdir:"):
-                nv, ch = rewrite_str(item, mapping)
-                n = int(ch)
-            else:
-                nv, n = item, 0
-            out.append(nv)
-            total += n
-        return out, total
-    if isinstance(value, dict):
-        return rewrite_json_value(value, mapping)
-    return value, 0
-
-
-def rewrite_json_value(value, mapping):
-    """Return (new_value, changed_count)."""
     if isinstance(value, str):
+        if embedded:
+            new, changed = rewrite_embedded_str(value, mapping)
+            return new, (1 if changed else 0)
         new, changed = rewrite_str(value, mapping)
-        return new, (1 if changed else 0)
+        if changed:
+            return new, 1
+        # Some caches store a JSON container as a string (e.g. scopeKey holds
+        # a serialized JSON array of path scopes).  Rewrite path prefixes
+        # inside such serialized containers without touching ordinary text.
+        st = value.lstrip()
+        if st[:1] in ("[", "{"):
+            try:
+                parsed = json.loads(value)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, (list, dict)):
+                nv, n = rewrite_json_value(parsed, mapping, embedded=False)
+                if n:
+                    return json.dumps(nv, ensure_ascii=False, separators=(",", ":")), n
+        return value, 0
     if isinstance(value, list):
         total = 0
         out = []
         for item in value:
-            nv, n = rewrite_json_value(item, mapping)
+            nv, n = rewrite_json_value(item, mapping, embedded=embedded)
             out.append(nv)
             total += n
         return out, total
@@ -270,50 +275,30 @@ def rewrite_json_value(value, mapping):
         total = 0
         out = {}
         for k, v in value.items():
-            if (k == "cwd" or k in JSON_STRING_KEYS) and isinstance(v, str):
-                nv, ch = rewrite_str(v, mapping)
-                out[k] = nv
-                total += int(ch)
-            elif (k == "cwd" or k in JSON_STRING_KEYS) and isinstance(v, (dict, list)):
-                nv, ch = rewrite_json_value(v, mapping)
-                out[k] = nv
-                total += ch
-            elif k in JSON_LIST_KEYS and isinstance(v, list):
-                nv, ch = rewrite_json_value(v, mapping)
-                out[k] = nv
-                total += ch
-            elif k == "space" and isinstance(v, dict):
-                nv, ch = rewrite_json_value(v, mapping)
-                name = v.get("name")
-                if isinstance(name, str):
-                    nn, nh = rewrite_str(name, mapping)
-                    if nh:
-                        nv = dict(nv)
-                        nv["name"] = nn
-                        ch += 1
-                out[k] = nv
-                total += ch
-            elif isinstance(v, dict):
-                nv, ch = rewrite_json_value(v, mapping)
-                out[k] = nv
-                total += ch
-            elif isinstance(v, list):
-                nv, ch = rewrite_json_containers(v, mapping)
-                out[k] = nv
-                total += ch
-            else:
-                out[k] = v
+            nk, kch = (k, False)
+            if isinstance(k, str):
+                nk, kch = rewrite_str(k, mapping)
+            nv, n = rewrite_json_value(v, mapping, embedded=embedded)
+            out[nk] = nv
+            total += int(kch) + n
         return out, total
     return value, 0
 
 
-def rewrite_json_text(text: str, mapping):
+def is_embedded_json_file(path: str) -> bool:
+    """Generated files whose prompt text embeds absolute old paths."""
+    p = path.replace("\\", "/")
+    return (p.endswith(".prompt-vars.json")
+            and "/agent-cli-prompt-vars/" in p)
+
+
+def rewrite_json_text(text: str, mapping, embedded=False):
     """Return (new_text, changed_count, parsed_ok)."""
     try:
         data = json.loads(text)
     except Exception:
         return text, 0, False
-    new_data, count = rewrite_json_value(data, mapping)
+    new_data, count = rewrite_json_value(data, mapping, embedded=embedded)
     if count == 0:
         return text, 0, True
     # Preserve rough formatting: pretty-print when the original had newlines.
@@ -800,7 +785,8 @@ def scan_json_files(root, mapping, apply: bool):
                 text = fh.read()
         except (OSError, UnicodeDecodeError):
             continue
-        new_text, count, ok = rewrite_json_text(text, mapping)
+        new_text, count, ok = rewrite_json_text(
+            text, mapping, embedded=is_embedded_json_file(path))
         if count:
             files.append((path, count))
             total += count

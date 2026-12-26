@@ -17,7 +17,8 @@ import json, os, sqlite3, sys
 home, at_rest = sys.argv[1], sys.argv[2]
 wb = os.path.join(home, ".workbuddy")
 for d in (wb, os.path.join(wb, "workspace", "sessions", "s1"),
-          os.path.join(wb, "skills", "foo"), os.path.join(home, "WorkBuddy", "Claw"),
+          os.path.join(wb, "skills", "foo"), os.path.join(wb, "agent-cli-prompt-vars"),
+          os.path.join(home, "WorkBuddy", "Claw"),
           os.path.join(home, ".config", "WorkBuddy"), os.path.join(home, ".codebuddy"),
           os.path.join(home, ".local", "share", "CodeBuddyExtension")):
     os.makedirs(d, exist_ok=True)
@@ -31,6 +32,16 @@ json.dump({"filePath": os.path.join(wb, "skills", "foo", "SKILL.md"),
            "iconUrl": "local-file://local" + os.path.join(wb, "skills", "foo", "icon.png"),
            "scopeKey": "user"},
           open(os.path.join(home, ".config", "WorkBuddy", ".skill-list-cache"), "w"))
+json.dump({"version": 1, "workspaces": {os.path.join(home, "WorkBuddy", "Claw"): {
+    "id": os.path.join(home, "WorkBuddy", "Claw"), "path": os.path.join(home, "WorkBuddy", "Claw"),
+    "displayName": "x", "updatedAt": 1}}}, open(os.path.join(wb, "workspace-display-names.json"), "w"))
+json.dump({"variables": {"workDir": os.path.join(home, "WorkBuddy", "Claw"),
+    "SoulPath": os.path.join(wb, "soul.md"),
+    "WorkbuddyMemory_1": "read " + os.path.join(home, "WorkBuddy", "Claw") + "/memory.md"}},
+    open(os.path.join(wb, "agent-cli-prompt-vars", "p1.prompt-vars.json"), "w"))
+json.dump({"iconUrl": "local-file://" + os.path.join(wb, "skills", "foo", "icon.png"),
+    "scopeKey": json.dumps([wb, os.path.join(wb, "skills")])},
+    open(os.path.join(wb, ".skill-list-cache.json"), "w"))
 open(os.path.join(wb, ".credentials.json"), "w").write("{\"k\":\"v\"}\n")
 os.chmod(os.path.join(wb, ".credentials.json"), 0o600)
 open(os.path.join(wb, "workspace", "sessions", "s1", "snapshot.json"), "w").write("{}\n")
@@ -101,6 +112,15 @@ assert st["note"] == "用户正文保持原样"
 cache = json.load(open(os.path.join(target, "home/.config/WorkBuddy/.skill-list-cache")))
 assert cache["filePath"].startswith(target + "/")
 assert cache["iconUrl"].startswith("local-file://local" + target + "/")
+wd = json.load(open(os.path.join(target, ".workbuddy/workspace-display-names.json")))
+wkey = list(wd["workspaces"])[0]
+assert wkey.startswith(target + "/") and wd["workspaces"][wkey]["id"].startswith(target + "/")
+pv = json.load(open(os.path.join(target, ".workbuddy/agent-cli-prompt-vars/p1.prompt-vars.json")))["variables"]
+assert pv["workDir"].startswith(target + "/") and pv["SoulPath"].startswith(target + "/")
+assert target in pv["WorkbuddyMemory_1"] and home not in pv["WorkbuddyMemory_1"]
+c2 = json.load(open(os.path.join(target, ".workbuddy/.skill-list-cache.json")))
+assert c2["iconUrl"].startswith("local-file://" + target + "/")
+assert target in c2["scopeKey"] and home not in c2["scopeKey"]
 print("apply assertions OK")
 PY
 
