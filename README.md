@@ -220,7 +220,18 @@ scripts/poc-desktop-m0.sh status --data-dir /tmp/workbuddy-m0-data
 scripts/poc-desktop-m0.sh stop --data-dir /tmp/workbuddy-m0-data
 ```
 
-M1 双模式状态机的开发机实测记录（连续切换无残留、陌生端口占用、模式文件损坏、切换中 SIGTERM、桌面失败回 Web、崩溃后自恢复、空库保护、旧进程不被误杀、Web 路由/健康/WS/OAuth 回调 smoke）见 [双模式改造方案 §12](docs/dual-mode-plan.md#12-m1-实施与实测记录2026-12-26)；M2 双入口与状态页/切换按钮见 §13。
+M1 双模式状态机的开发机实测记录（连续切换无残留、陌生端口占用、模式文件损坏、切换中 SIGTERM、桌面失败回 Web、崩溃后自恢复、空库保护、旧进程不被误杀、Web 路由/健康/WS/OAuth 回调 smoke）见 [双模式改造方案 §12](docs/dual-mode-plan.md#12-m1-实施与实测记录2026-12-26)；M2 双入口与状态页/切换按钮见 §13；M0 收尾（依赖预检、冷启动/切换耗时、内存/CPU、组件体积）见 §14。
+
+桌面双模式依赖预检（只读，可在 fnOS 包用户下运行；退出码 1 表示存在必需项缺失）：
+
+```bash
+bash scripts/preflight-desktop-deps.sh \
+  --kasm-root /path/to/kasm152-extract \
+  --electron-root /path/to/WorkBuddy \
+  --runtime /path/to/patched/runtime
+```
+
+不传参数时按 `cmd/main` 的默认候选路径查找（`$TRIM_APPDEST/vendor/kasmvnc`、`$TRIM_APPDEST/electron`、`$TRIM_APPDEST/runtime`、`/var/apps/nodejs_v22/target/bin/node` 等）。
 
 ## 已知限制与升级
 
@@ -229,7 +240,7 @@ M1 双模式状态机的开发机实测记录（连续切换无残留、陌生�
 - 部署脚本的 `/vol2/@app*` 路径与 `/var/apps/<app>` 布局仍为默认假设；迁移引擎已支持自动探测旧 home/目标及 `WB_*` 环境变量/参数覆盖。
 - 仅支持 x86_64 且没有 Xvfb 回退路径；跨公网访问建议放在 TLS 反向代理或 VPN 之后，并把 `WB_OAUTH_REDIRECT_BASE` 设为浏览器可达地址。
 - 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径、M2 的 `ui/config` 双入口与状态页/切换按钮已实现并在开发机隔离目录验证；fnOS 应用中心里「双入口实际可见」需安装打包后的 fpk 后在目标机确认；KasmVNC/Electron 打包与许可（M3）、GPU 降级与长期运行加固（M4）尚未实施。
-- M0 剩余项（真实账号登录与 VNC 内回调闭环、Web/桌面共享登录态全链路、目标 fnOS 依赖预检、CPU/冷启动耗时与安装体积实测）尚未完成；当前 Web/桌面回归只覆盖路由、健康、WS、OAuth 回调、入口与状态页，真实登录与界面内上传未在自动化冒烟中执行。
+- M0 收尾已完成依赖预检与冷启动/切换耗时、稳态内存/CPU、组件体积实测（见 §14）；M0 仍未完成真实账号登录与 VNC 内 OAuth 回调闭环、Web/桌面共享登录态全链路（需真实账号交互），以及双模式 fpk 完整打包后的实际体积（M3）。当前 Web/桌面自动化回归只覆盖路由、健康、WS、OAuth 回调、入口与状态页，真实登录与界面内上传未在自动化冒烟中执行。
 
 ## 安全说明
 

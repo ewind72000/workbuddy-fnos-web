@@ -197,7 +197,7 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 
 ### 4.5 资源与降级
 
-- KasmVNC + Electron 的内存/CPU 显著高于纯 Web；M0 记录 idle 与登录后的 RSS、CPU、启动时间。当前实测 idle PSS 约 950MiB（Electron 进程树约 812MiB、Xkasmvnc 约 55MiB、fcitx5 约 37MiB、openbox 约 18MiB），RSS 合计约 1.56GiB；CPU 与冷启动耗时尚未正式记录。
+- 资源实测（2026-12-26 M0 收尾，`/tmp/wb-gwtest` 隔离环境、真实 `/usr/bin/chromium`、perf 采样含 gateway+adapter+daemon+浏览器/Electron 进程树）：桌面稳态 idle PSS 约 1062MiB、RSS 约 1724MiB、10s 平均 CPU 约 9.7%（单核占比）；Web 稳态 idle PSS 约 1247MiB、RSS 约 2073MiB、CPU 约 8.3%（含无头 Chromium 进程树）；冷启动 Web 约 4.9s（`main start` 到 health ready），web→desktop 切换约 5.4s，desktop→web 约 8.2s。此前“桌面显著高于纯 Web”的判断在 Web 也启动无头 Chromium 的活跃会话下不成立；两者内存同一量级，详见 §14。
 - 默认使用保守帧率/分辨率上限（PoC 后定值）；状态页显示当前桌面分辨率/帧率。桌面启动失败自动回 Web。
 - 不把 Xvfb + x11vnc + noVNC 作为长期第二条维护路径。
 
@@ -296,15 +296,15 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 ## 10. 下一步
 
 1. M1 生命周期、状态机与 gateway 子路径已完成（2026-12-26，见 §12）；M2 的 `ui/config` 双入口、gateway 状态/切换页与切换按钮已完成（见 §13）。未采用 root supervisor：gateway 与 `cmd/main` 同为包用户，面板经 `--control-cmd` 以固定参数 `set-mode web|desktop` 调用 `cmd/main`；若后续需要跨用户控制，再引入只接受枚举的 Unix socket。
-2. 补齐 M0 收尾：真实账号登录与 VNC 内回调闭环、Web/桌面共享登录态全链路验证、目标机依赖预检、记录 CPU/冷启动耗时与打包体积；在目标 fnOS 安装后确认应用中心双入口可见。
-3. 下一步：M0 剩余项 → M3（打包/许可）→ M4（加固）。
+2. M0 收尾进展（2026-12-26，见 §14）：当前 fnOS/Debian 12 包用户（fn-deepseek-harness，uid 953）依赖预检通过（FAIL=0，WARN=1：默认 CDP 端口 9222 已被既有进程占用，部署前停旧版或改端口）；已记录冷启动/切换耗时、稳态 PSS/RSS/CPU 与组件体积。剩余：真实账号登录与 VNC 内浏览器回调闭环、Web/桌面共享登录态全链路（需要真实账号交互，本次未执行）、目标机安装打包后 fpk 确认双入口可见。
+3. 下一步：M0 真实登录闭环 → M3（打包/许可，含双模式 fpk 体积实测）→ M4（加固）。
 
 ## 11. M0 PoC 实测记录（2026-12-26）
 
 - 脚本：`scripts/poc-desktop-m0.sh`（`up` / `status` / `stop`，非 root；全部运行文件隔离在 `--data-dir`；按 PID + starttime 精确停止）。
 - 环境：当前开发机 `fn-deepseek-harness` 用户，官方 `/opt/WorkBuddy`（5.11.8）树 + 补丁后 `runtime` + KasmVNC 1.5.2 解包（`/tmp/kasm152-extract`）+ openbox + fcitx5 + 系统 DBus 会话。
 - 通过项：KasmVNC 只监听 `127.0.0.1` 的 websocket/HTTP 端口；无 X-Frame-Options，iframe 可加载；临时前缀代理 + `#path` 片段可用；Electron 双软链资源复用（缺 `app.asar.unpacked` 软链会报 product.json 缺失）；不需 `--no-sandbox`（非 root，官方 chrome-sandbox 4755）；中文输入法（XTest 输入 `中文 `）；KasmVNC 1.5.2 自定义二进制剪贴板 type 180 双向同步；CDP remote resize `900x556 → 1150x760`；`workbuddy://` wrapper 回调被 primary Electron 识别为 OAuth return。
-- 未完成项：真实账号登录与 VNC 内浏览器回调闭环；Web/桌面共享登录态；目标 fnOS 应用中心包用户的依赖预检；CPU/冷启动耗时；打包与体积实测。（正式 gateway token 子路径已于 M1 完成，`ui/config` 双入口已于 M2 完成。）
+- 未完成项：真实账号登录与 VNC 内浏览器回调闭环；Web/桌面共享登录态。（正式 gateway token 子路径、`ui/config` 双入口、依赖预检、CPU/冷启动耗时、资源与组件体积实测已于 M1/M2 及 §14 完成。）
 
 ## 12. M1 实施与实测记录（2026-12-26）
 
@@ -353,3 +353,54 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 | 语法检查 | `bash -n fpk/base/cmd/main`、`node --check fpk/patched/app/gateway/server.mjs`、`bash -n tests/gateway/selftest_gateway.sh` 通过 |
 
 遗留（M2 验收相关）：在目标 fnOS 安装打包后的 fpk 后确认应用中心双入口实际可见（本机未做真机安装/界面截图）。M0 收尾与 M3/M4 见 §10、§11。
+
+
+## 14. M0 收尾实测记录（2026-12-26）
+
+环境：当前 fnOS 主机（Debian GNU/Linux 12 bookworm），应用包用户 `fn-deepseek-harness`（uid 953，groups `fn-deepseek-harness,TrimApiUsers`）；Node.js v22 来自 `/var/apps/nodejs_v22/target/bin/node`（v22.24.0）；KasmVNC 1.5.2 解包 `/tmp/kasm152-extract`；官方 Electron 树 `/opt/WorkBuddy`；补丁 runtime `/tmp/wb-fpk-m0/app/runtime`；隔离测试环境 `/tmp/wb-gwtest`（gateway 48471 / web 48472 / desktop 46080 / CDP 49222，`WB_BROWSER_BIN=/usr/bin/chromium` 真实浏览器）。
+
+### 14.1 依赖预检
+
+新增 `scripts/preflight-desktop-deps.sh`（只读，支持 `--kasm-root/--electron-root/--runtime/--node/--desktop-port/--cdp-port`，退出码 1 表示存在 FAIL）。执行：
+
+```bash
+bash scripts/preflight-desktop-deps.sh --kasm-root /tmp/kasm152-extract   --electron-root /opt/WorkBuddy --runtime /tmp/wb-fpk-m0/app/runtime   --node /var/apps/nodejs_v22/target/bin/node
+```
+
+结果：**FAIL=0 WARN=1**。
+- PASS：非 root 用户运行；`ss/curl/xkbcomp/dbus-daemon/openbox/fcitx5/xauth/xdg-mime` 均在；`/usr/share/X11/xkb`；Xkasmvnc 的 `ldd` 无缺失；Electron `workbuddy` 的 `ldd` 无缺失；`chrome-sandbox` 为 root 4755 setuid；runtime 目录与入口存在；`/usr/bin/chromium`；`zh_CN.UTF-8` locale；`/dev/dri` 存在（桌面默认 `--disable-gpu`，GPU 降级留 M4）；中文字体 1 个（可用）；`/tmp/.X11-unix` 可写；`:30` 无残留锁/socket；端口 16080 空闲。
+- WARN：默认 CDP 端口 **9222 已被本机既有进程占用**（现有旧 WorkBuddy/浏览器相关进程）。部署新服务前需停旧服务或调整 `WB_BROWSER_CDP_PORT`/CDP 端口，否则预检会报冲突；这也说明目标机上旧版与新版并存时端口冲突是真实风险。
+
+### 14.2 冷启动与切换耗时（wall time，`date +%s%N`）
+
+| 操作 | 耗时 | 说明 |
+|---|---|---|
+| Web 冷启动 `main start`（真实 chromium） | 4.86s | 返回 rc=0 且 gateway `/_wb/health` ready、`/<token>/` 200（gateway+adapter+daemon+headless Chromium 全部起来） |
+| web→desktop `set-mode desktop` | 5.40s | rc=0，health ready，`/<token>/desktop/` 200；仍用 `/tmp/wb-gwtest` 既有数据目录 |
+| desktop→web `set-mode web` | 8.17s | rc=0，health ready；真实 chromium 拉起；此前用 `WB_BROWSER_BIN=/bin/false` 时约 28–33s 是因为脚本等待浏览器就绪 20s 超时 |
+
+### 14.3 稳态资源（切换后静置，单次采样；PSS 来自 `/proc/<pid>/smaps_rollup`，RSS 来自 `VmRSS`，进程集合按 `/tmp/wb-gwtest` 路径/env 归属）
+
+| 模式 | 进程数 | PSS | RSS | idle CPU（10s 平均） |
+|---|---|---|---|---|
+| Web（稳态） | 17（含采样器约 9MiB） | 1256MiB | 2085MiB | 8.3% 单核（采样本身并入 <0.1%） |
+| 桌面（稳态） | 16 | 1062MiB | 1724MiB | 9.7% 单核 |
+
+明细（Web 约）：gateway 50MiB、adapter 53MiB、daemon node 370MiB；无头 Chromium 树（主进程 120、renderer 337/63/26/16、GPU 42、network 47、zygotes 31、storage 8）。桌面约：gateway 72MiB、Xkasmvnc 61、openbox 16、fcitx5 41、dbus 1、Electron/workbuddy 进程树（主 164、renderer 273/201/68/57、network 28、utility 11、zygotes 80 等）、daemon node 57、at-spi 1.5、app 内 node 57。CPU 受应用后台活动影响，为采样值而非空闲下限；两种模式的资源同一量级，桌面并非“显著高于 Web”（因为 Web 也运行无头 Chromium）。
+
+### 14.4 体积（组件级，双模式 fpk 尚未打包，留 M3）
+
+| 组件 | 大小 | 说明 |
+|---|---|---|
+| 当前 Web-only fpk `dist/workbuddy-5.11.8-x86.fpk` | 302MB | 2026-12-26 02:09 构建（早于 M1/M2 代码；代码增量可忽略） |
+| 补丁 runtime（解包） | 786MB | `/tmp/wb-fpk-m0/app/runtime`，对应 fpk 内 app.tgz 约 303MB |
+| KasmVNC 1.5.2 | 2.4MB（.deb）/ 9.2MB（解包） | 解包目录 `/tmp/kasm152-extract` |
+| 官方 Electron 树 `/opt/WorkBuddy` | 1.6GB | `workbuddy` 主二进制 192MB；resources 1.4GB（app.asar 165MB、app.asar.unpacked 599MB、runtime 596MB）；其余为 Chromium 库/数据 |
+
+M3 打包时需对 Electron 资源去重（复用补丁 runtime 的软链/删除重复 app.asar.unpacked）后再出完整双模式 fpk；本次未产出双模式 fpk，不将组件合计当作最终包体积。
+
+### 14.5 仍未完成的 M0 项
+
+- 真实账号登录闭环（VNC 页面内完成登录 + `workbuddy://` OAuth 回调）：需要真实账号凭据并在桌面界面交互，本次未执行。
+- Web/桌面共享登录态全链路验证：依赖上一项真实登录，本次未执行；共享数据目录/软链机制已在 M1 验证。
+- `ui/config` 双入口在 fnOS 应用中心实际可见：需要安装 M3 打包后的 fpk 并打开应用中心确认，本次只验证了配置与 gateway 路由。
