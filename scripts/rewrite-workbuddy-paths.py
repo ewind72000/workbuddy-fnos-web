@@ -59,6 +59,7 @@ import argparse
 import json
 import os
 import re
+import functools
 import shutil
 import sqlite3
 import sys
@@ -217,19 +218,28 @@ def count_generic_prefix_hits(text, mapping) -> int:
     return n
 
 
+@functools.lru_cache(maxsize=16)
+def _embedded_matcher(items):
+    """Compiled single-pass matcher for all generic old prefixes (longest first)."""
+    olds = sorted({old for old, _new in items if old}, key=len, reverse=True)
+    if not olds:
+        return None, {}
+    pat = re.compile(r"(?:" + "|".join(re.escape(o) for o in olds) +
+                     r")(?=/|$|[^A-Za-z0-9_.-])")
+    return pat, {old: new for old, new in items if old}
+
+
 def rewrite_embedded_str(value, mapping) -> tuple[str, bool]:
-    """Prefix rewrite inside free-form user prompt text (only --rewrite-prompts)."""
-    if not isinstance(value, str):
+    """Rewrite path prefixes embedded inside a string (keys, prompt text, cached JSON)."""
+    if not isinstance(value, str) or not value:
         return value, False
-    changed = False
-    for old, new in mapping:
-        if old in (RES_PREFIX, RES_SUBPREFIX) or not old:
-            continue
-        pattern = re.compile(re.escape(old) + r"(?=/|$|[^A-Za-z0-9_.-])")
-        value, n = pattern.subn(lambda _m, new=new: new, value)
-        if n:
-            changed = True
-    return value, changed
+    items = tuple((old, new) for old, new in mapping
+                  if old and old not in (RES_PREFIX, RES_SUBPREFIX))
+    pat, lookup = _embedded_matcher(items)
+    if pat is None:
+        return value, False
+    new, n = pat.subn(lambda m: lookup[m.group(0)], value)
+    return new, bool(n)
 
 
 def rewrite_json_value(value, mapping, embedded=False):
@@ -277,7 +287,10 @@ def rewrite_json_value(value, mapping, embedded=False):
         for k, v in value.items():
             nk, kch = (k, False)
             if isinstance(k, str):
-                nk, kch = rewrite_str(k, mapping)
+                if embedded:
+                    nk, kch = rewrite_embedded_str(k, mapping)
+                else:
+                    nk, kch = rewrite_str(k, mapping)
             nv, n = rewrite_json_value(v, mapping, embedded=embedded)
             out[nk] = nv
             total += int(kch) + n
@@ -785,8 +798,9 @@ def scan_json_files(root, mapping, apply: bool):
                 text = fh.read()
         except (OSError, UnicodeDecodeError):
             continue
-        new_text, count, ok = rewrite_json_text(
-            text, mapping, embedded=is_embedded_json_file(path))
+        # JSON caches may embed old paths in dict keys ("installed...:{\"cwd\":\"/home/...\"}")
+        # or free text; rewrite embedded occurrences for every scanned JSON file.
+        new_text, count, ok = rewrite_json_text(text, mapping, embedded=True)
         if count:
             files.append((path, count))
             total += count

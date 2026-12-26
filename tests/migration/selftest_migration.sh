@@ -42,6 +42,9 @@ json.dump({"variables": {"workDir": os.path.join(home, "WorkBuddy", "Claw"),
 json.dump({"iconUrl": "local-file://" + os.path.join(wb, "skills", "foo", "icon.png"),
     "scopeKey": json.dumps([wb, os.path.join(wb, "skills")])},
     open(os.path.join(wb, ".skill-list-cache.json"), "w"))
+os.makedirs(os.path.join(wb, "storage", "s"), exist_ok=True)
+json.dump({"installed.v4:local:wb:{\"cwd\":\"" + os.path.join(wb, "a") + "\"}": {"data": []}},
+    open(os.path.join(wb, "storage", "s", "skills-installed-store.json"), "w"))
 open(os.path.join(wb, ".credentials.json"), "w").write("{\"k\":\"v\"}\n")
 os.chmod(os.path.join(wb, ".credentials.json"), 0o600)
 open(os.path.join(wb, "workspace", "sessions", "s1", "snapshot.json"), "w").write("{}\n")
@@ -121,6 +124,9 @@ assert target in pv["WorkbuddyMemory_1"] and home not in pv["WorkbuddyMemory_1"]
 c2 = json.load(open(os.path.join(target, ".workbuddy/.skill-list-cache.json")))
 assert c2["iconUrl"].startswith("local-file://" + target + "/")
 assert target in c2["scopeKey"] and home not in c2["scopeKey"]
+sk = json.load(open(os.path.join(target, ".workbuddy/storage/s/skills-installed-store.json")))
+k0 = list(sk)[0]
+assert target in k0 and home not in k0 and "installed.v4:local:wb:" in k0
 print("apply assertions OK")
 PY
 

@@ -1626,7 +1626,7 @@ def analyze(cfg, resume_state=None):
                 json_dry["files"] += 1
                 try:
                     new_text, count, ok = RW.rewrite_json_text(
-                        text, mapping, embedded=RW.is_embedded_json_file(jp))
+                        text, mapping, embedded=True)
                 except Exception:
                     continue
                 json_dry["hits"] += count
