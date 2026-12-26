@@ -364,8 +364,24 @@ fix_ownership() {
             chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$target" 2>/dev/null || true
         fi
     done
+    # 运行时目录（pid/锁/模式状态/XDG）：gateway 与 cmd/main 都可能以包用户身份调用 set-mode，必须可写。
+    if [ -d "$RUN_DIR" ]; then
+        chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$RUN_DIR" 2>/dev/null || true
+        chmod 700 "${RUN_DIR}/xdg" 2>/dev/null || true
+    fi
     if [ -f "$TOKEN_PATH" ]; then
         chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$TOKEN_PATH" 2>/dev/null || true
+    fi
+}
+
+# 创建运行目录并把归属交给包用户；root 调用时才 chown，包用户直接调用时保持现有归属。
+prepare_runtime_dirs() {
+    mkdir -p "$RUN_DIR" "${RUN_DIR}/xdg" "${TRIM_PKGVAR}/bin" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+    chmod 700 "${RUN_DIR}/xdg" 2>/dev/null || true
+    if [ "$(id -u)" = "0" ]; then
+        chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$RUN_DIR" 2>/dev/null || true
+        chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${TRIM_PKGVAR}/bin" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+        chmod 700 "${RUN_DIR}/xdg" 2>/dev/null || true
     fi
 }
 
@@ -409,10 +425,14 @@ browser_launch() {
         --remote-debugging-address=127.0.0.1 "--remote-debugging-port=${CDP_PORT}"
         "--user-data-dir=${BROWSER_PROFILE_DIR}" about:blank
     )
+    local home_dir="${TRIM_PKGVAR}/home"
     if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
-        bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 9>&- &
+        HOME="$home_dir" XDG_CONFIG_HOME="${home_dir}/.config" XDG_CACHE_HOME="${home_dir}/.cache" XDG_DATA_HOME="${home_dir}/.local/share" \
+            bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 9>&- &
     else
-        runuser -u "${TRIM_USERNAME}" -- bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 9>&- &
+        runuser -u "${TRIM_USERNAME}" -- env HOME="$home_dir" XDG_CONFIG_HOME="${home_dir}/.config" \
+            XDG_CACHE_HOME="${home_dir}/.cache" XDG_DATA_HOME="${home_dir}/.local/share" \
+            bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 9>&- &
     fi
     printf '%s\n' "$!" > "${PIDFILE_BROWSER}"
 }
@@ -464,8 +484,11 @@ browser_start() {
         log_line "browser: ERROR missing/invalid token in ${TOKEN_PATH}; CDP endpoint unavailable"
         return 1
     fi
-    mkdir -p "${BROWSER_PROFILE_DIR}" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+    local home_dir="${TRIM_PKGVAR}/home"
+    mkdir -p "${BROWSER_PROFILE_DIR}" "${TRIM_PKGVAR}/logs" \
+        "${home_dir}/.config/chromium" "${home_dir}/.cache" "${home_dir}/.local/share" 2>/dev/null || true
     chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${BROWSER_PROFILE_DIR}" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+    chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${home_dir}/.config" "${home_dir}/.cache" "${home_dir}/.local" 2>/dev/null || true
     chmod 700 "${BROWSER_PROFILE_DIR}" 2>/dev/null || true
     browser_launch
     i=0
@@ -623,7 +646,8 @@ mode_generation_next() {
     fi
     g="${g:-0}"
     g=$((g + 1))
-    printf '%s' "$g" > "$MODE_GENERATION_FILE" 2>/dev/null || true
+    atomic_write_file "$MODE_GENERATION_FILE" "$g" 644 || true
+    chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$MODE_GENERATION_FILE" 2>/dev/null || true
     printf '%s' "$g"
 }
 
@@ -652,7 +676,7 @@ mode_error() {
 
 # 模式切换/升级互斥：拿不到锁立即报错，不排队。
 acquire_lock() {
-    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    prepare_runtime_dirs
     if ! command -v flock >/dev/null 2>&1; then
         echo "ERROR: flock not found; cannot serialize mode operations" >&2
         return 1
@@ -1037,6 +1061,11 @@ desktop_preflight() {
         return 1
     fi
     tnum="$(desktop_tnum)"
+    # 上次启动失败可能留下本实例的 Xkasmvnc/openbox/fcitx5/launch 脚本包装进程；
+    # 仅匹配本实例独有的参数与路径，先清理再判断端口/display。
+    if ! desktop_backend_healthy; then
+        cleanup_stale_desktop_leftovers
+    fi
     if [ -e "/tmp/.X${tnum}-lock" ] || [ -e "/tmp/.X11-unix/X${tnum}" ]; then
         if ! desktop_backend_healthy; then
             log_line "desktop preflight: display ${DESKTOP_DISPLAY} lock/socket already exists"
@@ -1068,9 +1097,10 @@ launch_desktop_script() {
 
 start_desktop_backend() {
     local node="$1" ws="$2"
-    local eroot kroot kasm_libdir kasm_ld_path rsrc home_dir tnum i wait_secs
+    local eroot kroot kasm_libdir kasm_ld_path rsrc home_dir tnum i wait_secs xdg_runtime
     local dbus_addr="" dbus_lines=() dbus_line
     tnum="$(desktop_tnum)"
+    xdg_runtime="${RUN_DIR}/xdg"
     eroot="$(desktop_electron_root)" || { log_line "desktop start: Electron tree missing"; return 1; }
     kroot="$(desktop_kasm_root)" || { log_line "desktop start: KasmVNC tree missing"; return 1; }
     kasm_paths_from_root "$kroot" || { log_line "desktop start: invalid KasmVNC tree ${kroot}"; return 1; }
@@ -1093,7 +1123,14 @@ start_desktop_backend() {
     mkdir -p "$home_dir" "$home_dir/.config" "$home_dir/.cache" "$home_dir/.local/share" \
              "$home_dir/.local/state" "$ws/WorkBuddy" "${TRIM_PKGVAR}/.workbuddy/app" \
              "${TRIM_PKGVAR}/logs" "$RUN_DIR" "${RUN_DIR}/xdg" "${TRIM_PKGVAR}/bin" 2>/dev/null || true
-    chmod 700 "${RUN_DIR}/xdg" 2>/dev/null || true
+    prepare_runtime_dirs
+    # HOME 下 Electron/Chromium/crashpad 需要可写；此前以 root 运行的残留文件一并归还包用户。
+    if [ "$(id -u)" = "0" ]; then
+        chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$home_dir" 2>/dev/null || true
+        chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" \
+            "$home_dir/.config" "$home_dir/.cache" "$home_dir/.local" \
+            "${TRIM_PKGVAR}/.workbuddy" 2>/dev/null || true
+    fi
 
     # HOME 离屏软链对齐：Web 与桌面共用同一份配置/工作区，绝不制造第二份 profile
     align_home_links "$ws" || return 1
@@ -1134,7 +1171,14 @@ start_desktop_backend() {
 
     # DBus 会话总线
     if command -v dbus-daemon >/dev/null 2>&1; then
-        mapfile -t dbus_lines < <(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null 9>&-)
+        if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
+            mapfile -t dbus_lines < <(HOME="$home_dir" XDG_RUNTIME_DIR="$xdg_runtime" \
+                dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null 9>&-)
+        else
+            mapfile -t dbus_lines < <(runuser -u "${TRIM_USERNAME}" -- env HOME="$home_dir" \
+                XDG_RUNTIME_DIR="$xdg_runtime" \
+                dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null 9>&-)
+        fi
         if [ "${#dbus_lines[@]}" -ge 2 ]; then
             dbus_addr="${dbus_lines[0]}"
             printf '%s\n' "${dbus_lines[1]}" > "${RUN_DIR}/dbus.pid"
@@ -1145,7 +1189,6 @@ start_desktop_backend() {
 
     # 启动器脚本（全部以包用户运行；脚本自己记录 exec 后的 PID）
     local bin_dir="${TRIM_PKGVAR}/bin"
-    local xdg_runtime="${RUN_DIR}/xdg"
     cat > "${bin_dir}/launch-xkasmvnc.sh" <<EOF
 #!/bin/bash
 echo \$\$ > "${RUN_DIR}/xkasmvnc.pid"
@@ -1340,6 +1383,48 @@ kill_pids_matching() {
     done
 }
 
+# 本实例桌面进程独有的脚本路径/参数（不匹配旧版 /opt/WorkBuddy 或 fygo 桌面）。
+kill_own_desktop_patterns() {
+    local sig="$1" kdisplay
+    kdisplay="$(ere_escape "${DESKTOP_DISPLAY}")"
+    kill_pids_matching "$(ere_escape "${TRIM_PKGVAR}/bin/launch-xkasmvnc.sh")" "$sig"
+    kill_pids_matching "$(ere_escape "${TRIM_PKGVAR}/bin/launch-openbox.sh")" "$sig"
+    kill_pids_matching "$(ere_escape "${TRIM_PKGVAR}/bin/launch-fcitx5.sh")" "$sig"
+    kill_pids_matching "$(ere_escape "${TRIM_PKGVAR}/bin/launch-electron.sh")" "$sig"
+    kill_pids_matching "Xkasmvnc ${kdisplay}( |\$)" "$sig"
+    kill_pids_matching "openbox --sm-disable" "$sig"
+    kill_pids_matching "fcitx5 --verbose" "$sig"
+    kill_pids_matching "user-data-dir=${TRIM_PKGVAR}/.workbuddy/app" "$sig"
+    kill_pids_matching "$(ere_escape "${DESKTOP_TREE_DIR}")/workbuddy" "$sig"
+}
+
+# 上次失败遗留的本实例桌面进程清理：确认无 Xkasmvnc 后才释放 X lock/socket 与 pidfile。
+cleanup_stale_desktop_leftovers() {
+    local i tnum kdisplay
+    tnum="$(desktop_tnum)"
+    kdisplay="$(ere_escape "${DESKTOP_DISPLAY}")"
+    if ! pgrep -f -- "Xkasmvnc ${kdisplay}" >/dev/null 2>&1 \
+        && ! pgrep -f -- "openbox --sm-disable|fcitx5 --verbose|${TRIM_PKGVAR}/bin/launch-(xkasmvnc|openbox|fcitx5|electron)" >/dev/null 2>&1; then
+        return 0
+    fi
+    kill_own_desktop_patterns TERM
+    i=0
+    while [ "$i" -lt 4 ]; do
+        pgrep -f -- "Xkasmvnc ${kdisplay}|openbox --sm-disable|fcitx5 --verbose" >/dev/null 2>&1 || break
+        sleep 1
+        i=$((i + 1))
+    done
+    kill_own_desktop_patterns KILL
+    if ! pgrep -f -- "Xkasmvnc ${kdisplay}" >/dev/null 2>&1; then
+        if [ -f "${RUN_DIR}/desktop-start-info" ]; then
+            rm -f "/tmp/.X${tnum}-lock" "/tmp/.X11-unix/X${tnum}" 2>/dev/null || true
+        fi
+        rm -f "${RUN_DIR}/desktop.pid" "${RUN_DIR}/xkasmvnc.pid" "${RUN_DIR}/openbox.pid" \
+              "${RUN_DIR}/fcitx5.pid" "${RUN_DIR}/dbus.pid" "${RUN_DIR}/desktop-start-info"
+    fi
+    log_line "desktop cleanup: removed stale instance processes (display=${DESKTOP_DISPLAY})"
+}
+
 stop_desktop_backend() {
     local i tnum pid
     tnum="$(desktop_tnum)"
@@ -1351,6 +1436,7 @@ stop_desktop_backend() {
     kill_pidfile "${RUN_DIR}/openbox.pid" "openbox"
     kill_pidfile "${RUN_DIR}/xkasmvnc.pid" "Xkasmvnc" "${DESKTOP_DISPLAY}"
     kill_pidfile "${RUN_DIR}/dbus.pid" "dbus-daemon"
+    kill_own_desktop_patterns TERM
 
     i=0
     while { tcp_port_busy "$CDP_PORT" || tcp_port_busy "$DESKTOP_PORT" \
@@ -1368,15 +1454,11 @@ stop_desktop_backend() {
     if pgrep -f -- "user-data-dir=${TRIM_PKGVAR}/.workbuddy/app" >/dev/null 2>&1; then
         kill_pids_matching "user-data-dir=${TRIM_PKGVAR}/.workbuddy/app" KILL
     fi
+    kill_own_desktop_patterns KILL
 
-    # 若本实例曾启动 desktop（有 start-info），清理可能残留的 X lock/socket
-    if [ -f "${RUN_DIR}/desktop-start-info" ] && [ -n "$(pid_from_file "${RUN_DIR}/xkasmvnc.pid" 2>/dev/null || true)" ]; then
-        pid="$(pid_from_file "${RUN_DIR}/xkasmvnc.pid")"
-        if [ -d "/proc/${pid}" ] && ! proc_is_zombie "$pid"; then
-            kill -KILL "$pid" 2>/dev/null || true
-        fi
-    fi
-    if [ -f "${RUN_DIR}/desktop-start-info" ]; then
+    # 只有确认本实例 Xkasmvnc 已退出才删除 X lock/socket；否则会制造孤儿 X 服务。
+    if [ -f "${RUN_DIR}/desktop-start-info" ] \
+        && ! pgrep -f -- "Xkasmvnc $(ere_escape "${DESKTOP_DISPLAY}")" >/dev/null 2>&1; then
         rm -f "/tmp/.X${tnum}-lock" "/tmp/.X11-unix/X${tnum}" 2>/dev/null || true
     fi
     rm -f "${RUN_DIR}/desktop.pid" "${RUN_DIR}/xkasmvnc.pid" "${RUN_DIR}/openbox.pid" \
@@ -1444,6 +1526,7 @@ stop_backend() {
 switch_mode() {
     local target="$1" current node ws token reason=""
     mkdir -p "$RUN_DIR" "${TRIM_PKGVAR}/etc" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+    prepare_runtime_dirs
     normalize_mode_file >/dev/null
     current="$(effective_mode)"
 

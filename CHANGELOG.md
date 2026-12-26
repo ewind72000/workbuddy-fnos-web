@@ -22,6 +22,10 @@
 ### 修正
 - 修正 README 中 `DCR` 的拼写。
 - 修正 gateway `tokenInPath()` 切片错误导致 `/token/desktop/` 入口被误判为 Web 入口；修正双模式切换锁被后台子进程继承与 daemon 子进程清理范围过宽的问题。
+- 修正无头 Chromium 经 `runuser` 以包用户启动时缺少 `HOME`/`XDG_*`，导致 crashpad 报 `--database is required`；启动前同步修正浏览器 profile 与 HOME 子目录属主。
+- 修正以 root 运行 `cmd/main` 时 `var/run` 归 root 所有，导致桌面启动器写 pid 报 `Permission denied`；新增 `prepare_runtime_dirs` 在启动/加锁前将运行目录交给包用户，`mode-generation` 原子写入，`dbus-daemon` 改为以包用户启动。
+- 加固桌面停止/残留清理：按本实例唯一参数与脚本路径匹配（不碰旧版或 fygo 桌面），确认 Xkasmvnc 退出后才释放 X lock/socket，避免产生孤儿 X 服务并误报 display 冲突。
+- 真机 fnOS 部署验证：旧 WorkBuddy 数据迁移校验通过（101,440 文件、DB quick_check、JSON 改写 0 mismatch）；Web 与桌面双向热切换、失败回滚与 web 入口回归通过（见 `docs/dual-mode-plan.md` §16）。
 
 ### 说明
 - 仓库采用**构建器模式**：不随仓分发 WorkBuddy 运行时，需自行获取官方 Linux `.deb` 后本地打包。

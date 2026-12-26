@@ -130,6 +130,8 @@ sudo bash /var/apps/workbuddy/cmd/main set-mode desktop   # 或 web
 curl -s http://127.0.0.1:28471/_wb/health
 ```
 
+> 若当前 shell 继承了其他 DSH/应用注入的 `TRIM_*` 变量，`cmd/main` 会指向错误的应用路径；先执行 `env -u TRIM_PKGVAR -u TRIM_APPDEST -u TRIM_PKGHOME -u TRIM_USERNAME -u TRIM_GROUPNAME -u TRIM_SERVICE_PORT bash ...`。
+
 `cmd/main` 子命令：`start | stop | restart | status | status-all | mode-status | set-mode <web|desktop> | browser-start | browser-stop | browser-status`。
 
 ## 路径重写与收尾
@@ -254,7 +256,7 @@ bash scripts/preflight-desktop-deps.sh \
 - 运行时补丁按函数名唯一匹配：若新版本改动导致锚点不唯一或缺失，`patch_runtime_server.py` 会显式失败退出（退出码 2），不会静默产出半成品。
 - 部署脚本的 `/vol2/@app*` 路径与 `/var/apps/<app>` 布局仍为默认假设；迁移引擎已支持自动探测旧 home/目标及 `WB_*` 环境变量/参数覆盖。
 - 仅支持 x86_64 且没有 Xvfb 回退路径；跨公网访问建议放在 TLS 反向代理或 VPN 之后，并把 `WB_OAUTH_REDIRECT_BASE` 设为浏览器可达地址。
-- 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径、M2 的 `ui/config` 双入口与状态页/切换按钮、M3 的双模式打包/依赖锁定/许可/CI 已实现并在开发机隔离环境验证；fnOS 应用中心里「双入口实际可见」需把打包后的 fpk 安装到目标机后确认；GPU 降级与长期运行加固（M4）尚未实施。真实双模式 fpk 已在本机构建并检查内容，但尚未在 fnOS 应用中心安装实测。
+- 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径、M2 的 `ui/config` 双入口与状态页/切换按钮、M3 的双模式打包/依赖锁定/许可/CI 已实现并在开发机隔离环境验证；真机 fnOS 已完成部署、数据迁移与 Web ↔ 桌面双向热切换实测（见 `docs/dual-mode-plan.md` §16）；fnOS 应用中心里「双入口实际可见」仍以实际安装包在应用中心的展示为准；GPU 降级与长期运行加固（M4）尚未实施。
 - M0 收尾已完成依赖预检与冷启动/切换耗时、稳态内存/CPU、组件体积实测（见 §14），M3 已完成双模式 fpk 体积实测（见 §15）；仍未完成真实账号登录与 VNC 内 OAuth 回调闭环、Web/桌面共享登录态全链路（需真实账号交互）。当前 Web/桌面自动化回归只覆盖路由、健康、WS、OAuth 回调、入口与状态页，真实登录与界面内上传未在自动化冒烟中执行。
 
 ## 安全说明

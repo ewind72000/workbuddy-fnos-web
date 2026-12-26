@@ -429,6 +429,7 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 ```
 
 - 结果：**606,067,874 字节（约 578MiB）**，sha256 `3424205861c868141bba389714fd86de95c5a8d09a85b834cf3381515cf03412`，manifest checksum `48784dfa1ce42452d49a7763bc6138ca`，耗时约 1 分 49 秒。
+  （后续用官方 deb 重建的最终部署包为 606,065,049 字节、sha256 `bccbe5c3a25b413c0bd3cd1045e7b91833efcffca03ca32d5bff65314323543b`、manifest checksum `40ee2f307659254a266135482dc28347`，见 §16。）
 - fpk 结构：`manifest`、`cmd/*`、`config/*`、`config_callback/*`、`app.tgz` 等 22 项；`app.tgz` 内 25,221 项。
 - 组件 apparent size（`du --apparent-size`）：`app/runtime` 754M、`app/electron` 818M、`app/vendor/kasmvnc` 8.5M（`/vol3` 上按 64K 块分配显示的 `du -sh` 偏大，不代表内容大小）。
 - 去重检查：`app/electron/resources/app.asar` 与 `app.asar.unpacked` 在 `app.tgz` 清单中均为 0 条；`electron/resources/runtime/` 10,832 项、`electron/resources/licenses/` 保留、`electron/LICENSE.electron.txt` / `LICENSES.chromium.html` 存在；`electron/workbuddy`、`vendor/kasmvnc/usr/bin/Xkasmvnc`、`vendor/kasmvnc/usr/share/doc/kasmvncserver/copyright`、`runtime/main/server.js`、`adapter/server.mjs`、`gateway/server.mjs`、`ui/images/icon_64.png` 均在 `app.tgz` 中。
@@ -439,3 +440,13 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 - M0 真实账号登录闭环（VNC 内浏览器 OAuth 回调）与 Web/桌面共享登录态全链路；
 - fnOS 目标机安装 M3 fpk 后确认应用中心双入口可见、桌面模式可启动；
 - M4 加固（GPU 降级、长期运行、升级/回滚演练等，见 §9 风险清单）。
+
+
+## 16. 真机部署与双模式实测记录（2026-12-26 晚）
+
+- **构建与安装**：从官方 WorkBuddy 5.11.8 与 KasmVNC 1.5.2 构建最终双模式 fpk（606,065,049 B，sha256 `bccbe5c3…`）；按部署脚本安装到 `/vol2/@appcenter/workbuddy`、`/var/apps/workbuddy`，服务用户 `workbuddy`（936:943），数据目录 `/vol2/@appdata/workbuddy`；旧桌面进程按清单停止，自动启动钩子经 `--disable-autostart` 处理。
+- **旧数据迁移**：`migrate-workbuddy-data.sh` 预检 0 error（509 外部引用、3 个 copy 动作）；apply/resume/verify 全部通过：101,440 文件（rewritten 23、missing 0、mismatch 0），DB quick_check ok，JSON 改写 0 mismatch，外部 restored 目录（约 22 GiB 块分配/250k 文件）通过复制+映射进入新目录，默认排除 `~/.workbuddy/workspace/sessions` 子树。`at-rest-logger.json` 缺失导致凭据无法解锁，按文档接受并需重新登录。
+- **Web 模式**：`main start` 后 28471（gateway）/28472（adapter）/9222（无头 Chromium）就绪；gateway health ready；CDP 打开带 token 的页面并截图，登录态/历史任务/分组/工作区可见。无头 Chromium 需显式 `HOME`/`XDG_*`，已修复。
+- **桌面模式首次失败与修复**：root 运行 `main` 创建的 `var/run` 属主为 root，workbuddy 启动器写 pid 失败导致 Electron 未起；旧清理只按 pidfile，留下 `Xkasmvnc :30` 并过早删除 X lock。已加入运行目录 chown、dbus 以包用户启动、按本实例唯一参数清理、确认 X 退出后再删锁并修复 `xdg_runtime` 变量作用域。
+- **双向切换实测**：web→desktop 成功：`/_wb/health` = `mode":"desktop","phase":"ready"`，仅监听 28471、`127.0.0.1:16080`（KasmVNC）、`127.0.0.1:9222`（Electron CDP），Xkasmvnc/openbox/fcitx5/dbus 均为 workbuddy 且 X30 锁/socket 正常；desktop→web 成功：health = `mode":"web","phase":"ready"`，监听 28471/28472/9222，桌面进程与 `/tmp/.X30-lock`、`/tmp/.X11-unix/X30` 全部清理，无残留。
+- **遗留**：真实账号登录/上传/VNC 内 OAuth 回调与 Web/桌面共享登录态全链路交互回归；应用中心双入口展示；M4 加固。
