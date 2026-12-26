@@ -1,6 +1,6 @@
 # 构建产物与中间目录
-build/
-dist/
+/build/
+/dist/
 *.fpk
 
 # 运行时产物

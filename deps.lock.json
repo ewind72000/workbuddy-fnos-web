@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "workbuddy": {
+    "version": "5.11.8",
+    "note": "官方 WorkBuddy Linux x64 .deb 不随仓库分发，由构建方本地提供（--deb）或通过 DEB_URL + DEB_SHA256 下载。"
+  },
+  "kasmvnc": {
+    "version": "1.5.2",
+    "package": "kasmvncserver",
+    "filename": "kasmvncserver_debian_bookworm_1.5.2_amd64.deb",
+    "url": "https://github.com/kasmtech/KasmVNC/releases/download/v1.5.2/kasmvncserver_debian_bookworm_1.5.2_amd64.deb",
+    "sha256": "5f4bfda43e89178782eac37ae463b1d95d16ac5e45da8b7989ec75404e764993",
+    "size": 2497416,
+    "license": "GPL-2.0-or-later (含随包第三方组件，详见 deb 内 /usr/share/doc/kasmvncserver/copyright)",
+    "source": "https://github.com/kasmtech/KasmVNC/tree/v1.5.2"
+  },
+  "system_optional": [
+    { "package": "openbox", "role": "桌面窗口管理器（可选，缺失时桌面无 WM）", "license": "GPL-2.0-or-later" },
+    { "package": "fcitx5", "role": "桌面中文输入法（可选，缺失时无中文输入）", "license": "LGPL-2.1-or-later" },
+    { "package": "dbus-daemon", "role": "桌面会话总线（可选）", "license": "GPL-2.0-or-later or AFL-2.1, and Expat and Tcl-BSDish" },
+    { "package": "x11-xkb-utils", "role": "xkbcomp：X11 键盘映射（桌面必需）", "license": "MIT/X11（以系统包随附版权文件为准）" },
+    { "package": "xauth", "role": "X11 认证（可选）", "license": "MIT/X11（以系统包随附版权文件为准）" }
+  ]
+}

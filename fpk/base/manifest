@@ -1,7 +1,7 @@
 appname               = workbuddy
 version               = 5.11.8
 display_name          = WorkBuddy (unofficial fnOS web port)
-desc                  = 非官方 WorkBuddy 5.11.8 飞牛 fnOS 原生 Web 适配，由 workbuddy-fnos-web 项目独立维护，与腾讯无关。安装包在本地由构建脚本从官方 Linux 安装包生成，本仓库与构建输入均不含腾讯运行时；服务端以 workbuddy 包用户运行于 28471 端口，浏览器或飞牛桌面直接打开完整工作台（无需 Xvfb / VNC / 桌面串流）；登录态与工作区保存在 NAS 上；运行时复用应用中心的 Node.js v22。
+desc                  = 非官方 WorkBuddy 5.11.8 飞牛 fnOS 原生 Web/桌面双模式适配，由 workbuddy-fnos-web 项目独立维护，与腾讯无关。安装包在本地由构建脚本从官方 Linux 安装包与锁定 KasmVNC 生成，本仓库与构建输入均不含腾讯运行时；服务端以 workbuddy 包用户运行于 28471 端口，提供 Web 工作台与可选的桌面模式（Electron + KasmVNC）；登录态与工作区保存在 NAS 上；运行时复用应用中心的 Node.js v22。
 platform              = x86
 source                = thirdparty
 developer             = workbuddy-fnos-web contributors (unofficial)

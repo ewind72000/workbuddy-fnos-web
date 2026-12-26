@@ -1,0 +1,78 @@
+name: build-fpk
+
+# 仅手动触发：下载并校验官方 WorkBuddy deb（sha256 必填）后构建 fpk。
+# 仓库不缓存/不分发任何第三方二进制；未提供 deb 时不会运行构建。
+on:
+  workflow_dispatch:
+    inputs:
+      deb_url:
+        description: "官方 WorkBuddy Linux x64 .deb 的下载地址"
+        required: true
+        type: string
+      deb_sha256:
+        description: "官方 WorkBuddy .deb 的 SHA-256"
+        required: true
+        type: string
+      kasm_url:
+        description: "可选：KasmVNC deb 镜像地址（仍需匹配 deps.lock.json 的 sha256）"
+        required: false
+        default: ""
+        type: string
+      no_desktop:
+        description: "只构建 Web 包（不打包 Electron/KasmVNC）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build script selftest (fixture deb/kasm, no real deb needed)
+        run: bash tests/build/selftest_build.sh
+
+  build:
+    runs-on: ubuntu-latest
+    needs: selftest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install fnpack
+        uses: mengzhuo/setup-fnpack@v1
+        with:
+          version: "1.3.3"
+
+      - name: Build fpk
+        env:
+          DEB_URL: ${{ inputs.deb_url }}
+          DEB_SHA256: ${{ inputs.deb_sha256 }}
+          KASM_URL: ${{ inputs.kasm_url }}
+          NO_DESKTOP: ${{ inputs.no_desktop }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$NO_DESKTOP" = "true" ]; then
+            args+=(--no-desktop)
+            out="dist/workbuddy-webonly.fpk"
+          else
+            out="dist/workbuddy-dual.fpk"
+          fi
+          bash scripts/build-fpk.sh "${args[@]}" --out "$out"
+          mkdir -p dist
+          sha256sum "$out" > dist/SHA256SUMS
+          ls -lh "$out"
+          cat dist/SHA256SUMS
+
+      - name: Upload fpk and SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbuddy-fpk-and-sums
+          path: |
+            dist/*.fpk
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

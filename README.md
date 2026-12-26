@@ -4,7 +4,7 @@
 
 > 本项目为社区独立实现，与腾讯及其关联公司无关，也未获其赞助或认可，详见 [NOTICE](NOTICE)。
 
-> 截至 2026-12-26，当前代码已实现纯 Web 与 Web + 桌面双模式（M1 状态机与双后端、M2 双入口与状态页/切换按钮已落地）：以下为规划 / 已实施文档：
+> 截至 2026-12-26，当前代码已实现纯 Web 与 Web + 桌面双模式（M1 状态机与双后端、M2 双入口与状态页/切换按钮、M3 双模式打包/依赖锁定/许可与 CI 已落地）：以下为规划 / 已实施文档：
 > - [双模式改造方案（Web + 桌面）](docs/dual-mode-plan.md)（M0 PoC 部分验证；M1、M2 已实施并有开发机隔离实测记录；M3–M4 尚未实施）
 > - [通用数据迁移方案](docs/migration-plan.md)（通用迁移引擎与统一入口已按方案实施）
 
@@ -47,15 +47,24 @@ tests/migration/          迁移引擎自测夹具
 
 ## 构建 .fpk
 
-1. 自行获取与 `fpk/base/manifest` 中 `version` 一致的官方 WorkBuddy Linux x64 `.deb`（当前为 5.11.8）。
-2. 在仓库根目录执行：
+构建需要两部分本地输入：与 `fpk/base/manifest` 中 `version` 一致的官方 WorkBuddy Linux x64 `.deb`（当前为 5.11.8），以及 KasmVNC 1.5.2 的 `kasmvncserver_debian_bookworm_1.5.2_amd64.deb`（`deps.lock.json` 固定其 URL 与 sha256；本机缓存没有时脚本会下载并校验）。
+
+1. 自行获取官方 WorkBuddy `.deb`（仓库不分发；本地开发也可用 `--electron-root` 指向已解包的 WorkBuddy 目录，但这不是官方 deb 路径）。
+2. 在仓库根目录执行（默认产出**双模式** fpk：Web + Electron/KasmVNC 桌面）：
 
    ```bash
    bash scripts/build-fpk.sh --deb /path/to/WorkBuddy-linux-x64-deb-5.11.8.<build>.deb
    ```
 
-   常用选项：`--work <dir>` 构建工作目录、`--out <file>` 输出路径、`--fnpack <bin>`、`--keep` 保留中间产物、`-h`。
-   脚本会解包 deb → 解 `app.asar` 到 runtime 并合并 `app.asar.unpacked` → 重建 8 条相对软链 → 给 `runtime/main/server.js` 打 OAuth 回调基址补丁 → 组装骨架 → `fnpack build --nosign`，最后打印产物大小、`sha256` 与 manifest checksum（可直接用于部署前校验）。
+   - 只构建纯 Web 包：加 `--no-desktop`（不下载/不打包 KasmVNC 与 Electron，默认输出 `dist/workbuddy-<版本>-x86-webonly.fpk`）。
+   - KasmVNC deb：默认按 `deps.lock.json` 下载并校验；离线可加 `--kasm-deb /path/to/kasmvncserver_debian_bookworm_1.5.2_amd64.deb`（仍会校验 sha256）；镜像可用 `--kasm-url` 或 `KASM_URL`，`--kasm-sha256` 可在测试/自定义场景覆盖；`WB_CACHE_DIR` 改缓存目录（默认 `~/.cache/workbuddy-fnos-web`），`WB_CACHE_BUST=1` 强制重下。
+   - CI / 非交互：同时设置 `DEB_URL` 与 `DEB_SHA256`（成对，缺一即报错；拒绝未校验下载），不传 `--deb` 即可；校验失败会中止。
+   - 本地开发替代：`--electron-root <已解包的 WorkBuddy 目录>`（需含 `workbuddy` 与 `resources/{app.asar,app.asar.unpacked}`）+ `--icon64` / `--icon256`。
+   - 其他：`--work <dir>`、`--out <file>`、`--fnpack <bin>`、`--keep`、`-h`。
+
+   脚本流程：解包 WorkBuddy → 解 `app.asar` 到 `app/runtime` 并合并 `app.asar.unpacked`、重建 8 条相对软链、给 `runtime/main/server.js` 打 OAuth 回调基址补丁；双模式再解包 KasmVNC 1.5.2 到 `app/vendor/kasmvnc`、把 Electron 树放进 `app/electron`（去掉与 runtime 重复的 `resources/app.asar`、`resources/app.asar.unpacked`，保留 `resources/runtime` 与许可文件）；最后 `fnpack build --nosign`，打印产物大小、`sha256` 与 manifest checksum。
+
+   双模式 fpk 实测（2026-12-26，`--electron-root /opt/WorkBuddy` + 锁定 KasmVNC，`--keep` 检查）：**606,067,874 字节（约 578MiB）**，sha256 `3424205861c868141bba389714fd86de95c5a8d09a85b834cf3381515cf03412`，耗时约 1 分 49 秒；包内 `app.tgz` 25,221 项，组件 apparent size 为 runtime 754M + electron 818M + kasmvnc 8.5M，已确认 `app/electron/resources` 下无重复的 `app.asar` / `app.asar.unpacked`。详见 [docs/dual-mode-plan.md §15](docs/dual-mode-plan.md#15-m3-构建与许可实测记录2026-12-26)。
 
 > 构建产物属于本地衍生文件，不随仓库分发；其中 WorkBuddy 运行时的许可与使用条款以官方安装包为准。
 
@@ -211,6 +220,12 @@ bash tests/gateway/selftest_gateway.sh
 
 覆盖：健康/鉴权、`/token/` 与 `/token/desktop/` 路由、桌面 `#path` 注入与 302/子路径、WebSocket 101、模式切换中/模式文件损坏的 503、状态页 CSRF 与同源校验、`--control-cmd` 调 `set-mode` 成功/失败（exit code 与输出）、无 control-cmd 时的面板降级提示。
 
+构建脚本自测（用 dpkg-deb 造 WorkBuddy/KasmVNC 最小 fixture + stub `fnpack`，不依赖官方 deb、不联网、不触碰线上数据；覆盖双模式组件布局、去重、补丁与许可文件、`--no-desktop`、`--electron-root`、缺 deb/校验失败错误路径）：
+
+```bash
+bash tests/build/selftest_build.sh
+```
+
 M0 桌面 PoC（开发验证，不是生产入口；用官方 Electron 树 + 补丁后的 runtime + KasmVNC 1.5.2 + openbox/fcitx5，全部运行在独立的 `--data-dir` 下）：
 
 ```bash
@@ -220,7 +235,7 @@ scripts/poc-desktop-m0.sh status --data-dir /tmp/workbuddy-m0-data
 scripts/poc-desktop-m0.sh stop --data-dir /tmp/workbuddy-m0-data
 ```
 
-M1 双模式状态机的开发机实测记录（连续切换无残留、陌生端口占用、模式文件损坏、切换中 SIGTERM、桌面失败回 Web、崩溃后自恢复、空库保护、旧进程不被误杀、Web 路由/健康/WS/OAuth 回调 smoke）见 [双模式改造方案 §12](docs/dual-mode-plan.md#12-m1-实施与实测记录2026-12-26)；M2 双入口与状态页/切换按钮见 §13；M0 收尾（依赖预检、冷启动/切换耗时、内存/CPU、组件体积）见 §14。
+M1 双模式状态机的开发机实测记录（连续切换无残留、陌生端口占用、模式文件损坏、切换中 SIGTERM、桌面失败回 Web、崩溃后自恢复、空库保护、旧进程不被误杀、Web 路由/健康/WS/OAuth 回调 smoke）见 [双模式改造方案 §12](docs/dual-mode-plan.md#12-m1-实施与实测记录2026-12-26)；M2 双入口与状态页/切换按钮见 §13；M0 收尾（依赖预检、冷启动/切换耗时、内存/CPU、组件体积）见 §14；M3 双模式打包与许可见 §15。
 
 桌面双模式依赖预检（只读，可在 fnOS 包用户下运行；退出码 1 表示存在必需项缺失）：
 
@@ -239,8 +254,8 @@ bash scripts/preflight-desktop-deps.sh \
 - 运行时补丁按函数名唯一匹配：若新版本改动导致锚点不唯一或缺失，`patch_runtime_server.py` 会显式失败退出（退出码 2），不会静默产出半成品。
 - 部署脚本的 `/vol2/@app*` 路径与 `/var/apps/<app>` 布局仍为默认假设；迁移引擎已支持自动探测旧 home/目标及 `WB_*` 环境变量/参数覆盖。
 - 仅支持 x86_64 且没有 Xvfb 回退路径；跨公网访问建议放在 TLS 反向代理或 VPN 之后，并把 `WB_OAUTH_REDIRECT_BASE` 设为浏览器可达地址。
-- 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径、M2 的 `ui/config` 双入口与状态页/切换按钮已实现并在开发机隔离目录验证；fnOS 应用中心里「双入口实际可见」需安装打包后的 fpk 后在目标机确认；KasmVNC/Electron 打包与许可（M3）、GPU 降级与长期运行加固（M4）尚未实施。
-- M0 收尾已完成依赖预检与冷启动/切换耗时、稳态内存/CPU、组件体积实测（见 §14）；M0 仍未完成真实账号登录与 VNC 内 OAuth 回调闭环、Web/桌面共享登录态全链路（需真实账号交互），以及双模式 fpk 完整打包后的实际体积（M3）。当前 Web/桌面自动化回归只覆盖路由、健康、WS、OAuth 回调、入口与状态页，真实登录与界面内上传未在自动化冒烟中执行。
+- 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径、M2 的 `ui/config` 双入口与状态页/切换按钮、M3 的双模式打包/依赖锁定/许可/CI 已实现并在开发机隔离环境验证；fnOS 应用中心里「双入口实际可见」需把打包后的 fpk 安装到目标机后确认；GPU 降级与长期运行加固（M4）尚未实施。真实双模式 fpk 已在本机构建并检查内容，但尚未在 fnOS 应用中心安装实测。
+- M0 收尾已完成依赖预检与冷启动/切换耗时、稳态内存/CPU、组件体积实测（见 §14），M3 已完成双模式 fpk 体积实测（见 §15）；仍未完成真实账号登录与 VNC 内 OAuth 回调闭环、Web/桌面共享登录态全链路（需真实账号交互）。当前 Web/桌面自动化回归只覆盖路由、健康、WS、OAuth 回调、入口与状态页，真实登录与界面内上传未在自动化冒烟中执行。
 
 ## 安全说明
 
@@ -250,4 +265,4 @@ bash scripts/preflight-desktop-deps.sh \
 
 ## 许可
 
-本项目原创代码以 MIT 许可发布，见 [LICENSE](LICENSE)。WorkBuddy、腾讯等名称与标识归其各自权利人所有，其运行时部分的使用以官方安装包为准，见 [NOTICE](NOTICE)。
+本项目原创代码以 MIT 许可发布，见 [LICENSE](LICENSE)。WorkBuddy、腾讯等名称与标识归其各自权利人所有，其运行时部分的使用以官方安装包为准，见 [NOTICE](NOTICE)。随构建产物打包的第三方组件（KasmVNC GPL-2.0-or-later、Electron/Chromium、WorkBuddy 运行时、可选系统依赖）见 [THIRD_PARTY.md](THIRD_PARTY.md) 与 [COPYRIGHT.md](COPYRIGHT.md)。

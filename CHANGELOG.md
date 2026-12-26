@@ -16,6 +16,7 @@
 - `scripts/preflight-desktop-deps.sh`：桌面双模式依赖预检（用户/命令/Node/KasmVNC/Electron/runtime/Chromium/字体/端口/display）。
 - M0 收尾实测记录（§14）：真实 chromium 下 Web 冷启动 4.9s、web→desktop 5.4s、desktop→web 8.2s；稳态 idle PSS 桌面约 1062MiB、Web 约 1247MiB；依赖预检 FAIL=0/WARN=1（默认 CDP 端口 9222 被既有进程占用）；组件体积：Web-only fpk 302MB、runtime 786MB、KasmVNC 9.2MB、Electron 树 1.6GB。
 - 双模式（Web + 桌面）M1：`cmd/main` 状态机与 `set-mode`/`mode-status`、常驻 gateway 的 `etc/mode` 路由与切换中 503、双后端启停/预检/回滚、崩溃残留清理、HOME 软链共享 `.workbuddy`；详见 `docs/dual-mode-plan.md` §12。
+- M3 双模式打包与许可：`scripts/build-fpk.sh` 默认打包 Electron 树（去重 `resources/app.asar` 与 `app.asar.unpacked`）与 KasmVNC 1.5.2，`--no-desktop` 产出纯 Web 包，`--electron-root` 支持离线开发树，`DEB_URL`+`DEB_SHA256` 强制校验；新增 `deps.lock.json`、`THIRD_PARTY.md`、`COPYRIGHT.md`、`.github/workflows/build-fpk.yml`、`tests/build/selftest_build.sh` 与 asar fixture；真实双模式 fpk 实测 606,067,874 字节（约 578MiB，sha256 `34242058…`）；详见 `docs/dual-mode-plan.md` §15。
 - `README.md`、`NOTICE`、`LICENSE`（MIT）。
 
 ### 修正

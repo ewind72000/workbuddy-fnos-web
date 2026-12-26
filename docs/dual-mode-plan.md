@@ -297,7 +297,7 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 
 1. M1 生命周期、状态机与 gateway 子路径已完成（2026-12-26，见 §12）；M2 的 `ui/config` 双入口、gateway 状态/切换页与切换按钮已完成（见 §13）。未采用 root supervisor：gateway 与 `cmd/main` 同为包用户，面板经 `--control-cmd` 以固定参数 `set-mode web|desktop` 调用 `cmd/main`；若后续需要跨用户控制，再引入只接受枚举的 Unix socket。
 2. M0 收尾进展（2026-12-26，见 §14）：当前 fnOS/Debian 12 包用户（fn-deepseek-harness，uid 953）依赖预检通过（FAIL=0，WARN=1：默认 CDP 端口 9222 已被既有进程占用，部署前停旧版或改端口）；已记录冷启动/切换耗时、稳态 PSS/RSS/CPU 与组件体积。剩余：真实账号登录与 VNC 内浏览器回调闭环、Web/桌面共享登录态全链路（需要真实账号交互，本次未执行）、目标机安装打包后 fpk 确认双入口可见。
-3. 下一步：M0 真实登录闭环 → M3（打包/许可，含双模式 fpk 体积实测）→ M4（加固）。
+3. M3 已完成（2026-12-26，见 §15）：`build-fpk.sh` 默认双模式打包、`deps.lock.json` 锁定 KasmVNC 1.5.2 与 sha256、`THIRD_PARTY.md`/`COPYRIGHT.md`/`NOTICE`、CI workflow、fixture 自测；真实双模式 fpk 已生成并检查（606,067,874 字节，约 578MiB）。下一步：M0 真实登录闭环与 fnOS 上安装实测 → M4（加固）。
 
 ## 11. M0 PoC 实测记录（2026-12-26）
 
@@ -404,3 +404,38 @@ M3 打包时需对 Electron 资源去重（复用补丁 runtime 的软链/删除
 - 真实账号登录闭环（VNC 页面内完成登录 + `workbuddy://` OAuth 回调）：需要真实账号凭据并在桌面界面交互，本次未执行。
 - Web/桌面共享登录态全链路验证：依赖上一项真实登录，本次未执行；共享数据目录/软链机制已在 M1 验证。
 - `ui/config` 双入口在 fnOS 应用中心实际可见：需要安装 M3 打包后的 fpk 并打开应用中心确认，本次只验证了配置与 gateway 路由。
+
+## 15. M3 构建与许可实测记录（2026-12-26）
+
+### 15.1 实现
+
+| 项 | 内容 |
+|---|---|
+| 构建脚本 | `scripts/build-fpk.sh` 默认产出双模式 fpk（`app/electron` + `app/vendor/kasmvnc` + `app/runtime` + `app/adapter` + `app/gateway`）；`--no-desktop` 产出纯 Web fpk；`--electron-root` 支持离线本地树；`DEB_URL`+`DEB_SHA256` 成对下载校验；`--kasm-deb`/`--kasm-url`/`--kasm-sha256`/`WB_CACHE_DIR`/`WB_CACHE_BUST` |
+| 依赖锁定 | 新增 `deps.lock.json`：WorkBuddy 5.11.8（官方 deb 不随库）、KasmVNC 1.5.2 `kasmvncserver_debian_bookworm_1.5.2_amd64.deb`（官方 release URL，sha256 `5f4bfda43e89178782eac37ae463b1d95d16ac5e45da8b7989ec75404e764993`，2,497,416 字节，GPL-2.0-or-later）、可选系统依赖许可清单 |
+| 许可 | 新增 `THIRD_PARTY.md`、`COPYRIGHT.md`；更新 `NOTICE`；KasmVNC 的 GPL-2.0-or-later 源码链接与 deb `/usr/share/doc/kasmvncserver/copyright` 保留；Electron 树保留 `LICENSE.electron.txt`、`LICENSES.chromium.html`、`resources/licenses`、`resources/runtime`、`default_app.asar` |
+| 测试 | 新增 `tests/build/make_fixture_asar.py` 与 `tests/build/selftest_build.sh`（fixture deb + KasmVNC deb + stub fnpack，4 组：双模式完整性/去重/许可/补丁、`--no-desktop`、`--electron-root`、错误路径），全部 PASS |
+| CI | 新增 `.github/workflows/build-fpk.yml`（`workflow_dispatch`，输入 deb_url/deb_sha256/kasm_url/no_desktop；selftest job + 构建 job，产出 fpk 与 `SHA256SUMS` 上传统计 artifact） |
+
+### 15.2 真实双模式构建
+
+命令：
+
+```bash
+bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
+  --icon64 /tmp/wb-fpk-m0/ICON.PNG --icon256 /tmp/wb-fpk-m0/ICON_256.PNG \
+  --kasm-deb /tmp/kasm152.deb \
+  --work build --out dist/workbuddy-5.11.8-x86.fpk --keep
+```
+
+- 结果：**606,067,874 字节（约 578MiB）**，sha256 `3424205861c868141bba389714fd86de95c5a8d09a85b834cf3381515cf03412`，manifest checksum `48784dfa1ce42452d49a7763bc6138ca`，耗时约 1 分 49 秒。
+- fpk 结构：`manifest`、`cmd/*`、`config/*`、`config_callback/*`、`app.tgz` 等 22 项；`app.tgz` 内 25,221 项。
+- 组件 apparent size（`du --apparent-size`）：`app/runtime` 754M、`app/electron` 818M、`app/vendor/kasmvnc` 8.5M（`/vol3` 上按 64K 块分配显示的 `du -sh` 偏大，不代表内容大小）。
+- 去重检查：`app/electron/resources/app.asar` 与 `app.asar.unpacked` 在 `app.tgz` 清单中均为 0 条；`electron/resources/runtime/` 10,832 项、`electron/resources/licenses/` 保留、`electron/LICENSE.electron.txt` / `LICENSES.chromium.html` 存在；`electron/workbuddy`、`vendor/kasmvnc/usr/bin/Xkasmvnc`、`vendor/kasmvnc/usr/share/doc/kasmvncserver/copyright`、`runtime/main/server.js`、`adapter/server.mjs`、`gateway/server.mjs`、`ui/images/icon_64.png` 均在 `app.tgz` 中。
+- 未做：真实官方 WorkBuddy `.deb` 输入下的双模式构建（本机无该 deb，等价目录树来自已安装的 `/opt/WorkBuddy`）；`--no-desktop` 真实 deb 构建（仅 fixture 自测覆盖）；在 fnOS 应用中心安装该 fpk 并验证双入口/桌面模式（需目标机操作）。
+
+### 15.3 未完成 / 后续
+
+- M0 真实账号登录闭环（VNC 内浏览器 OAuth 回调）与 Web/桌面共享登录态全链路；
+- fnOS 目标机安装 M3 fpk 后确认应用中心双入口可见、桌面模式可启动；
+- M4 加固（GPU 降级、长期运行、升级/回滚演练等，见 §9 风险清单）。
