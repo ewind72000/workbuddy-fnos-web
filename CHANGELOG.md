@@ -11,10 +11,12 @@
 - `fpk/base/`：fnOS 应用包骨架，含 manifest（`version=5.11.8`、`service_port=28471`、依赖应用 `nodejs_v22`）、安装/升级/卸载回调与安装向导。
 - `scripts/`：`build-fpk.sh`（从官方 Linux `.deb` 本地构建 `.fpk`）、部署、迁移、路径重写、回滚、OAuth 运行时补丁等脚本。
 - `tests/callback-bridge/`：MCP OAuth 回调桥与 WebSocket RPC 的自测与探针脚本。
+- 双模式（Web + 桌面）M1：`cmd/main` 状态机与 `set-mode`/`mode-status`、常驻 gateway 的 `etc/mode` 路由与切换中 503、双后端启停/预检/回滚、崩溃残留清理、HOME 软链共享 `.workbuddy`；详见 `docs/dual-mode-plan.md` §12。
 - `README.md`、`NOTICE`、`LICENSE`（MIT）。
 
 ### 修正
 - 修正 README 中 `DCR` 的拼写。
+- 修正 gateway `tokenInPath()` 切片错误导致 `/token/desktop/` 入口被误判为 Web 入口；修正双模式切换锁被后台子进程继承与 daemon 子进程清理范围过宽的问题。
 
 ### 说明
 - 仓库采用**构建器模式**：不随仓分发 WorkBuddy 运行时，需自行获取官方 Linux `.deb` 后本地打包。

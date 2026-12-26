@@ -1,0 +1,333 @@
+# WorkBuddy fnOS 原生双模式改造方案（v2）
+
+> 状态：**M0 PoC 部分验证**（2026-12-26）：启动脚本与实测结论见 §11；M1-M4 尚未实施，实际行为以仓库脚本和后续 PoC 结论为准。
+> 基线：官方 WorkBuddy 5.11.8、KasmVNC 1.5.2。关联：[通用数据迁移方案](migration-plan.md)。
+
+## 0. 修订摘要
+
+本稿接替 2026-12-26 上午的 v1 方案，主要修正：
+
+1. **KasmVNC 从 1.4.0 升到并固定为 1.5.2**（PoC 已验证回环启动）；1.4.0 不再作为随包回退版本。每个 WorkBuddy deb 新版本发布时，都用 KasmVNC 1.5.2 与当时最新版各跑一次兼容检查；KasmVNC 自身发新版也单独触发一次；通过后再更新 pin。
+2. **模式切换写成状态机**：文件锁、目标模式预检、旧后端完全停止与端口/display 释放、新后端探活、超时清理和自动回滚，不能只看进程名或版本号。
+3. **热升级不能原样覆盖官方 deb**：我们的 runtime 带 OAuth 基址补丁、`app.asar` 解包和 8 条相对软链，升级必须重新执行完整补丁流程，并验证 daemon `--stdio` 握手、adapter 协议能力和 `/_wb/health`；Web runtime 与桌面 Electron 必须同版本。
+4. **桌面依赖和隔离写清楚**：`xkbcomp/xkb-data`、openbox、fcitx5 是中文桌面的实际依赖；KasmVNC 只监听回环，由带 token + Origin 校验的网关反代 HTTP 和 WebSocket；不复制容器版的 root / `--no-sandbox` 默认值。
+5. **迁移范围按 2026-12-24 已确认方案 C 执行**：默认**不迁** `~/.workbuddy/workspace/sessions/` 整棵子树；数据库 `sessions` 表及会话历史仍在迁移范围内。详见 [迁移方案](migration-plan.md)。
+6. **P0/P1 运维项全部保留**：版本元数据/更新检查、可回滚热升级、健康检查/自检/doctor/通知、备份恢复、状态页、日志轮转、CI、构建参数校验、安全基线和文档。
+
+## 1. 目标与边界
+
+### 1.1 目标
+
+- 同一个 fnOS 应用包（应用 id 不变）提供两种入口：**WorkBuddy Web**（默认，纯 Node 适配）与 **WorkBuddy 桌面**（KasmVNC + 完整 Electron 桌面）。
+- 两种模式共用**同一套数据目录**、**同一份 SQLite/工作区/登录态**，任何时刻只能有一个后端在写数据。
+- 网关常驻 28471，模式切换不改变用户访问入口、不丢 token、不需要重新安装应用。
+- 所有功能仅以**包用户**运行；仓库只含自有源码、脚本、文档和测试，不含任何第三方运行时二进制。
+
+### 1.2 非目标
+
+- 不把 fpk 改成容器版架构，不引入 VNC 之外的远程桌面方案作为默认路径。
+- 不内置腾讯运行时、Electron 二进制、KasmVNC 二进制或含运行时的 fpk 产物。
+- 不做非官方自动签到、注入或风控绕过。
+- 不默认以 root 运行 Chromium/Electron，不默认关闭 Chromium 沙箱。
+- 不把 Xvfb + x11vnc + noVNC 作为第二条正式发布路径；只在排障文档里保留为思路。
+
+### 1.3 已确认的边界事实
+
+- 现有 Web 版 adapter 通过 stdio JSON-RPC 拉起官方 daemon，浏览器加载官方 renderer 与自有 shim；`build-fpk.sh` 目前只从官方 deb 提取 `resources/`，完整 Electron 壳尚未打包。
+- fnOS 应用中心的 `ui/config` 支持多入口；多入口在 fnOS 的实际渲染仍需 M0 真机确认。
+- KasmVNC 为 GPL-2+；随 fpk 分发时必须履行对应的源码提供/许可声明义务。
+
+## 2. 目标架构
+
+```
+fnOS 应用中心
+  ├── 入口 1: WorkBuddy Web    → /<token>/
+  └── 入口 2: WorkBuddy 桌面   → /<token>/desktop/
+
+gateway（常驻，28471，包用户运行）
+  ├─ token / cookie 鉴权、Origin 校验、/_wb/health、状态页
+  ├─ mode=web     → 反向代理 127.0.0.1:28472（HTTP + WebSocket）
+  └─ mode=desktop → 反向代理 127.0.0.1:16080（HTTP + WebSocket）
+
+mode=web（互斥）                         mode=desktop（互斥）
+web-bridge + daemon + headless Chromium   Xkasmvnc(:30，仅回环)
+                                           ├─ openbox（窗口管理）
+                                           ├─ fcitx5（中文输入）
+                                           └─ Electron WorkBuddy（包用户）
+```
+
+### 2.1 组件职责
+
+| 组件 | 职责 |
+|---|---|
+| `cmd/main` | 读取模式、生命周期管理（start/stop/restart/status）、模式切换、空库保护、进程匹配、状态文件、互斥锁 |
+| gateway | 28471 常驻；token/cookie/Origin 鉴权；静态状态页；Web/桌面反代；健康端点；不直接启停业务后端 |
+| web-bridge | 现有 `server.mjs` 的 Web 适配部分；仅 web 模式运行；28472 只监听回环 |
+| 桌面后端 | 启动 Xkasmvnc、openbox/fcitx5（存在且已通过预检）、官方 Electron；不启动 daemon（桌面 Electron 自己做后端） |
+| 可选 supervisor | 仅供 M2 的界面切换使用；只接受固定枚举 `web\|desktop`，不做任意 shell 执行 |
+
+### 2.2 数据布局（原则）
+
+沿用现有 fnOS 包变量，不在文档或脚本中硬编码某台机器的绝对路径：
+
+```
+TRIM_PKGVAR=<应用数据目录>            # 实际由 fnOS 注入
+HOME=<TRIM_PKGVAR>/home
+WB_DATA_DIR=<TRIM_PKGVAR>
+WORKBUDDY_CONFIG_DIR=<TRIM_PKGVAR>/.workbuddy
+WORKBUDDY_USER_DATA_DIR=<TRIM_PKGVAR>/.workbuddy/app
+WB_WORKSPACE=<TRIM_PKGVAR>/workspace
+```
+
+硬规则：
+
+- 两种模式必须指向同一 `TRIM_PKGVAR/.workbuddy`、同一个 workspace、同一个 `workbuddy.db`；桌面 Electron 不允许在 `home/.workbuddy` 另建第二份 profile。
+- Electron 启动前显式传入 `HOME`、`WORKBUDDY_CONFIG_DIR`、`WORKBUDDY_USER_DATA_DIR`，并把 `--user-data-dir` 指向 `$TRIM_PKGVAR/.workbuddy/app`；M0 必须实测官方 Electron 是否按这些变量复用资料，若仍要求传统路径，只能做受控兼容，不得让两份 profile 并存。
+- 写所有权只在安装、升级和迁移时显式做；`cmd/main` 现有 `fix_ownership` 默认只修顶层目录，新增文件不能依赖自动修复。
+
+### 2.3 文件与默认值
+
+| 文件 | 用途 |
+|---|---|
+| `etc/token`（600） | 访问 token；升级/切换不重置 |
+| `etc/mode` | 期望模式，只允许 `web` 或 `desktop`；临时文件 + `mv` 原子写 |
+| `etc/mode.prev` | 上一次成功模式，用于失败回退 |
+| `run/mode.lock` | 模式切换/升级互斥锁（`flock`） |
+| `run/mode-state.json` | 切换阶段、PID、代次、错误原因；便于状态页和故障诊断 |
+| `etc/client.env` | 版本元数据：内置/overlay、客户端版本、KasmVNC 版本与 sha256、来源、最近检查时间 |
+
+端口默认值（环境变量可覆盖，实施时统一从 `cmd/main` 注入）：
+
+| 用途 | 默认值 | 监听 |
+|---|---|---|
+| 网关/用户入口 | 28471 | 对外（现有 fnOS 端口） |
+| web-bridge 内部端口 | 28472 | `127.0.0.1` |
+| KasmVNC HTTP/WebSocket | 16080 | `127.0.0.1` |
+| KasmVNC RFB | 16081 | `127.0.0.1`（1.5.2 实测该参数不产生 TCP 监听，不能作为依赖端口） |
+| Chromium CDP（headless / 桌面） | 9222 | `127.0.0.1` |
+
+## 3. 生命周期与模式状态机
+
+### 3.1 状态
+
+- 期望状态：`etc/mode`（web/desktop）。
+- 运行状态（`mode-state.json`）：`idle → stopping-old → starting-target → ready`；失败进入 `rolling-back → ready` 或 `degraded`。
+- 切换期间 gateway 保持运行，用户请求收到明确的 503/切换中页面，不自动打开陌生代理目标。
+
+### 3.2 互斥与校验
+
+1. 任何 `mode set`、`desktop-start/stop`、`web-start/stop`、热升级共用 `run/mode.lock`；获取不到锁立即报错，不排队等待。
+2. 进入切换前先做目标模式预检：二进制/依赖缺失、端口被非自身进程占用、display 锁已存在、磁盘空间不足，直接拒绝，不停止当前后端。
+3. 只匹配本安装的进程（按 cmdline 路径+参数，不按模糊进程名）；发现占用端口的陌生进程时报错，绝不 kill。
+4. 旧后端停止后必须确认：进程已退出、内部端口不再监听、X display 锁已释放；不满足时 10s 后 TERM→KILL，仍不释放则失败回退。
+
+### 3.3 切换流程
+
+1. 获取锁，记录切换前模式与 PID。
+2. 停旧后端：
+   - web：headless Chromium → adapter/daemon → 等待 28472 释放；
+   - desktop：Electron → fcitx5/openbox → Xkasmvnc → 等待 16080/16081/9222 与 display 资源释放。
+3. 启动目标后端：
+   - web：等 `/_wb/health`、daemon `--stdio` 能力探测和 28472 监听；保留空库保护；
+   - desktop：等 Xkasmvnc 回环 HTTP/WebSocket 端口、X display、Electron 进程存活；依赖检查失败不启动；超时上限可配置，默认桌面 180s、Web 120s。
+4. 全部通过后原子更新 `etc/mode` / `etc/mode.prev` / `mode-state.json`；状态页显示「切换中→完成」。
+5. 任何一步失败：停掉半启动的目标后端，清理 PID/锁，恢复上一成功模式并重启；写 `logs/mode-error.log`，不留下半启动状态。
+6. 开机/应用中心启动：gateway 先起；读到 `desktop` 但启动失败时明确提示并回退 Web（`etc/mode=web`），不保持不可用状态。
+
+桌面模式启动失败、依赖缺失或用户主动关闭时，统一回到 Web 模式；若 Web 也起不来，进入 `degraded` 并在状态页给出修复命令。
+
+### 3.4 界面切换（M2）
+
+- `cmd/main mode set web|desktop` 是可靠的 CLI 路径。
+- 状态页提供按钮时，由 gateway 以包用户调用同一套 `cmd/main` 流程；若确实需要 root（目前所有后端进程都可以包用户运行，不默认引入 root 监督进程），只能使用仅接受 `web|desktop` 枚举的 Unix socket 控制接口，并校验 token/CSRF。
+- 禁止让 gateway 拼接任意命令或路径后执行。
+
+## 4. 桌面后端
+
+### 4.1 KasmVNC 版本与隔离
+
+- **固定 1.5.2**（PoC 已验证可启动）：
+  - amd64: `kasmvncserver_debian_bookworm_1.5.2_amd64.deb`，sha256 `5f4bfda43e89178782eac37ae463b1d95d16ac5e45da8b7989ec75404e764993`
+  - arm64: `kasmvncserver_debian_bookworm_1.5.2_arm64.deb`，sha256 `b847429cbcf95736fdd5c3be682eea38cae4d689f012eec9c2d5f221b175d1c2`
+- 启动前校验 sha256；构建缓存与 `deps.lock.json` 记录版本、URL、sha256；**仓库和公开 Release 不提交二进制**。
+- KasmVNC 为 GPL-2+；`NOTICE` / `THIRD_PARTY.md` 记录许可与源码获取方式，构建脚本提供源码链接或下载指引。
+
+启动参数草案（实际路径按打包位置，全部以包用户运行）：
+
+```bash
+Xkasmvnc :30 -geometry 1440x900 -depth 24 \
+  -interface 127.0.0.1 -publicIP 127.0.0.1 \
+  -rfbport 16081 -websocketPort 16080 -udpPort 0 \
+  -httpd "$APPDEST/vendor/kasmvnc/share/kasmvnc/www" \
+  -xkbdir "$XKB_DIR" \
+  -SecurityTypes None -DisableBasicAuth
+```
+
+要求：
+
+- 必须显式 `-interface 127.0.0.1 -publicIP 127.0.0.1`，否则可能触发绑定或 ICE 公网探测；必须 `-udpPort 0`；必须探测实际监听地址，确认只有回环，不出现 `0.0.0.0`/`::`。
+- `-DisableBasicAuth -SecurityTypes None` 只在「回环 + gateway token 鉴权」前提下成立；16080/16081 不对外暴露。若未来启用 VNC 自身认证，密码需满足 1.5.2 规则（至少 6 字节、不得包含冒号/换行），不能依赖默认密码。
+- 1.5.2 调整过密码/配置行为并修复 WebSocket 握手缓冲区溢出；升级 KasmVNC 前必须重跑兼容与安全验证。
+- 启动命令关键字是 `Xkasmvnc`；其他 KasmVNC 辅助二进制仅在需要时打包。
+- **M0 实测（1.5.2）**：`-websocketPort` 监听 `127.0.0.1`，同时提供 HTTP 页面与 WebSocket；`-rfbport` 传参后没有 TCP 监听。不要向 gateway 之外暴露端口；在正式包中仍需每次复核这一行为。
+
+### 4.2 gateway 反代
+
+- `/<token>/desktop/` → `http://127.0.0.1:16080/`；`/<token>/desktop/websockify`（WebSocket upgrade）→ `/websockify`；精确校验固定上游，不能成为开放代理。
+- 对 WebSocket 同样校验 token/cookie、`Origin` 必须等于本站，拒绝跨站升级；不对非当前模式的入口自动转发。
+- 静态资源路径和 noVNC/websockify 的基准路径必须在 M0 实测：若上游页面含绝对路径，优先启动参数/查询串传入 path，必要时仅对该页面做最小 `<base>` 注入，不做通用 HTML 重写。
+- **M0 实测**：1.5.2 的 noVNC 默认把 WebSocket 连到站点根 `/websockify`。临时前缀代理（`/desk/*` → `127.0.0.1:16080/*`）下，页面 URL 需要带 `#path=<前缀>/websockify`；不带片段时会请求根 `/websockify` 而失败。正式 gateway 应通过注入 path 或等效配置解决，不能假设相对路径自动生效。
+- 桌面入口不可用时返回说明页/503 并显示当前模式与切换方法，不裸露上游 502。
+
+### 4.3 窗口管理与中文输入
+
+- 依赖预检：`xkbcomp`、`xkb-data`（必需）、`openbox`、`fcitx5`（桌面模式正式支持的前提）。
+- M0 应先确认 fnOS 上这些包的可用性。缺失时：`xkbcomp/xkb-data` 直接禁止切桌面；openbox/fcitx5 缺失默认不启用桌面模式或在状态页明确列出缺失项并需显式确认，不能静默以「界面能打开」冒充可用。
+- 若目标用户普遍缺失，M3 再评估随包 vendor（需要逐个登记许可证），不在本稿先假定一定打包。
+- GPU 默认关闭 `-hw3d`；只有确认服务用户在 `video/render` 组且 `/dev/dri` 可访问时才尝试，失败自动回退软件渲染。不得为了 GPU 给包用户过宽权限。
+
+### 4.4 Electron 桌面进程
+
+- 以包用户运行；环境清掉 `ELECTRON_RUN_AS_NODE` 等继承变量。优先保留官方 `chrome-sandbox` 沙箱；只有实测不可用才允许回退 `--no-sandbox` 并在文档显著记录，不允许以 root 运行。
+- 启动参数中的 `--user-data-dir` 必须指向 `$TRIM_PKGVAR/.workbuddy/app`，工作目录为统一 workspace；是否与 daemon 共用登录态由 M0 验证。
+- 资源复用：桌面树使用 `resources/app -> ../../runtime` **并且** `resources/app.asar.unpacked -> ../../runtime/app.asar.unpacked` 两条相对软链（只建 `app` 时官方 Electron 会因找不到 `resources/app.asar.unpacked/cli/product.json` 而启动失败）；删除桌面树中重复的 `app.asar`/`app.asar.unpacked`。必须保证 Web 与桌面使用同一版本、同一补丁。
+- 登录/OAuth：桌面内没有普通浏览器，`xdg-open` 包装脚本用回环 display 内的 Chromium 打开 http(s) URL；**M0 实测** 该包装脚本（`.desktop` 的 `Exec=` 不加引号）可把 `workbuddy://oauth-return?...` 送进 primary Electron，主日志记录 `[DeepLink] handled as OAuth return`。真实账号登录和远程浏览器回调闭环尚未验证；备选方案是 Web 登录后共享登录态，但需先证明登录态确实共享。
+- **M0 实测数据**：`WORKBUDDY_CONFIG_DIR` 与 `WORKBUDDY_USER_DATA_DIR` 被官方主进程采用，`workbuddy.db`、设置和 Electron profile 落在 `$TRIM_PKGVAR/.workbuddy`；但 UI 设置页仍显示 `~/.workbuddy`，部分日志写在 `$HOME/.workbuddy/logs`，默认工作空间是 `$HOME/WorkBuddy`（`WORKBUDDY_APP_NAME` 可改最后一段名），不是 `WB_WORKSPACE`。PoC 脚本临时用 `$HOME/.workbuddy -> $CONFIG_DIR` 与 `$HOME/WorkBuddy -> $WORKSPACE/WorkBuddy` 两条软链对齐；正式实现必须固化或改为受控兼容，不能留双 profile。
+- 剪贴板由 KasmVNC 提供；输入法进程由 display 启动脚本拉起；卸载/停止时同步清理。
+
+### 4.5 资源与降级
+
+- KasmVNC + Electron 的内存/CPU 显著高于纯 Web；M0 记录 idle 与登录后的 RSS、CPU、启动时间。当前实测 idle PSS 约 950MiB（Electron 进程树约 812MiB、Xkasmvnc 约 55MiB、fcitx5 约 37MiB、openbox 约 18MiB），RSS 合计约 1.56GiB；CPU 与冷启动耗时尚未正式记录。
+- 默认使用保守帧率/分辨率上限（PoC 后定值）；状态页显示当前桌面分辨率/帧率。桌面启动失败自动回 Web。
+- 不把 Xvfb + x11vnc + noVNC 作为长期第二条维护路径。
+
+## 5. 版本、更新检查与升级
+
+### 5.1 版本元数据
+
+`etc/client.env` 或等价 manifest 记录：
+
+- 内置客户端版本（官方 deb 解包时的版本）与 deb sha256；
+- 当前生效 runtime 来源（builtin/overlay）、版本、路径；
+- KasmVNC 版本 + 对应架构 sha256、启动参数摘要；
+- 构建时间、兼容检查结果摘要（WorkBuddy deb 版本 × KasmVNC 版本）。
+
+### 5.2 检查更新（P0，只读）
+
+- 先查官方更新接口（容器版当前使用 `https://copilot.tencent.com/v2/update`，失败回退 `https://www.workbuddy.cn/v2/update`）；域名白名单限制为 `download.codebuddy.cn`、`www.workbuddy.cn`、`download.workbuddy.cn`、`copilot.tencent.com`，全部 HTTPS。
+- 返回的版本按数值语义比较（不按字符串比），只作为提示；不自动下载或安装。
+- 真正下载 deb 时必须计算下载字节的实际 sha256，不能只信接口 JSON 的 `sha256hash`；校验失败不落地、不复用缓存。
+- 结果写 `etc/client.env`（600）时用临时文件 + 原子替换；不输出 token/凭据。
+
+### 5.3 可回滚运行时热升级（P0）
+
+命令建议：`scripts/upgrade-runtime.sh --check | --hot [--deb <path>] | --rollback | --rebuild`。
+
+核心规则：
+
+1. **升级单元 = 官方 deb 中 Web runtime + Electron 桌面树同版本**，因为两者共用补丁与数据协议。禁止只替换 Web runtime 导致两端版本不一致。
+2. **不复制容器版原样 overlay 做法**：每个新版本都重新解包、解 `app.asar`、合并 `app.asar.unpacked`、重建 8 条相对软链、打 OAuth 基址补丁；产物放独立版本目录 `app-overlay/v<version>/`。
+3. 流程：获取锁 → 下载到临时文件并校验 sha256 → 解包到 staging → 重跑完整补丁 → 校验关键文件/动态库 → 写版本 manifest → 停对应服务 → 原子切换 overlay 指针 → 重启并验证 → 失败恢复旧指针和旧服务。
+4. 验证不只看进程名/版本号：daemon `--stdio` 握手、adapter 协议能力检查、`/_wb/health`、端口监听、当前模式后端可用；桌面健康不确定时至少验证二进制与依赖并回退 Web。
+5. overlay 版本必须**严格高于**内置版本；同版本或更低忽略。只保留 current + prev，自动清理最旧版本；应用中心升级到同版本/更高版本后自动使用内置版本并清掉过期 overlay。
+6. `app-overlay` 与内置运行时**不进入默认数据备份**（只在备份 manifest 里记版本）；需要完整快照时另行备份。恢复备份时若 overlay 缺失，提示需重新安装/重建，不能默默回退到不兼容版本。
+7. 升级和模式切换共用锁，防止同时切模式与切版本。
+
+### 5.4 新 WorkBuddy deb / 新 KasmVNC 发布时的兼容门禁
+
+每次发布新 WorkBuddy deb，或 KasmVNC 发布新版本，都运行同一套检查并记录结果：
+
+1. 拉取最新版信息（来源与 sha256 校验）。
+2. 用**当前 pin 的 KasmVNC 1.5.2** 与 **当时最新 KasmVNC** 分别测试：
+   - libc/glib、X11/xcb/xkb 依赖；
+   - `-interface/-publicIP/-xkbdir/-udpPort` 等启动参数；
+   - 密码/配置文件行为变化；
+   - 回环监听、HTTP/WebSocket、剪贴板、输入法；
+   - 官方 Electron 启动、`resources/app` 复用、登录态/数据目录兼容。
+3. 通过后更新 `deps.lock.json` / `client.env` 并在 CHANGELOG 记录；不通过则维持旧 pin，Web 模式不受影响。
+4. 不自动升级 KasmVNC；只有明确通过 M0 级桌面冒烟才改 pin。
+
+## 6. 运维与可观测性（P0/P1）
+
+| 优先级 | 项目 | 方案 | 验收要点 |
+|---|---|---|---|
+| P0 | 健康检查 + 通知 | `/_wb/health`、`cmd/main status`、deploy/healthcheck；`start_period=300s` 适配 Electron 冷启动；只在“健康→失败”转变时通知，恢复后清除失败标记 | 启动慢不误报；失败能告警；恢复不再重复告警 |
+| P0 | 自检与 doctor | `selfcheck.sh` 逐项列出版本、模式、进程、端口、依赖、鉴权、DB 完整性；`doctor.sh` 只读体检端口/目录/依赖/接口/磁盘并输出修复建议 | 缺依赖时能给出可执行修复命令；不打印 token |
+| P0 | 备份/恢复 | `backup.sh` 停服务后备份 `$TRIM_PKGVAR` 数据（排除 logs、cache、`.upload-*.part`、运行时/overlay），600 权限，`--keep N`，可选 age/gpg；`restore.sh` 拒绝绝对路径与 `..`、先校验再解压、失败自动恢复服务 | SQLite 一致快照；覆盖/保留旧数据路径安全；恢复后校验可启动 |
+| P0 | 状态页 | token 保护下的 `/_wb/status` 或同路径状态页：当前模式、客户端版本、内置/overlay、官方最新版本、KasmVNC 版本、进程、内存/磁盘、通知状态 | 未授权不可见；显示版本来源与切换状态 |
+| P0 | 数据迁移 | 见 [迁移方案](migration-plan.md)；迁移是启用新包前的 P0 门禁 | dry-run、完整性、回滚和默认排除范围通过审查 |
+| P1 | 日志轮转 | `adapter.log`、`info.log`、`browser.log` 等按大小切分（参考 10MB × 3），避免占满数据盘 | 长期运行日志有上限 |
+| P1 | CI | 手动 `workflow_dispatch`：输入 deb URL + sha256，构建 fpk 并产出 `SHA256SUMS` + 临时 artifact；测试不依赖真实官方 deb，用 fixture | 可复现构建；仓库不含运行时二进制 |
+| P1 | 构建参数 | `DEB_URL` 与 `DEB_SHA256` 必须成对；`--deb` 本地包优先；`WB_CACHE_BUST`；KasmVNC 下载缓存、镜像/apt 源参数化、失败校验 | 离线/国内源构建可复现；URL 与哈希不能单缺 |
+| P1 | 安全基线 | HTTPS/域名白名单、实际 sha256、路径穿越防护、凭据 700/600、回环绑定、Origin/CSRF、token 默认开启（**不照搬容器版 `UPLOAD_AUTH` 默认关**） | 安全测试通过；文档写明边界 |
+| P1 | 文档 | README、部署说明、技术说明、反向代理与安全、故障排查、每版本开发记录 | 用户可按文档完成安装/迁移/回滚 |
+
+## 7. 构建、开源与许可
+
+- 仓库只提交自有源码、脚本、模板、文档、测试和 `deps.lock.json`；不提交 deb、asar、Electron/Chromium、KasmVNC 二进制或含 WorkBuddy 运行时的 fpk。
+- 构建脚本：本地官方 WorkBuddy deb + KasmVNC deb（或按锁文件下载并 sha256 校验）；没有本地 deb 时清晰报错；支持 `--no-desktop` 继续产出纯 Web 包。
+- 许可文件：`NOTICE`、`THIRD_PARTY.md`、`COPYRIGHT.md` 维护 KasmVNC GPL-2+、openbox/fcitx5 等可选组件的许可与获取方式；公开 Release 只放源码 tag 与 checksums，不发布含官方运行时的二进制。
+- 体积提示：双模式 fpk 预期显著大于现有 Web 包；PoC 后给出实测安装体积并写入 README，不能不经实测就承诺大小。
+
+## 8. 分阶段实施与验收
+
+| 阶段 | 内容 | 验收标准 |
+|---|---|---|
+| **M0 PoC（部分完成，见 §11）** | 真机以包用户手起 KasmVNC 1.5.2（上述参数）+ openbox/fcitx5（若可用）+ 官方 Electron；验证回环监听、WebSocket/iframe、`resources/app` 复用、OAuth、剪贴板、中文输入、终端/对话框 | 能在 VNC 页面完成一次登录并正常输入；记录资源占用、依赖缺口和体积；失败点明确 |
+| **M1 状态机与双后端** | 实现锁、模式状态文件、stop/start 清理、端口/display 释放、就绪探测与回滚、共享数据硬规则、Web 兼容回归 | 双向切换连续 5 次无残留；中途杀后端可清理；旧版/陌生进程不被误杀；空库保护仍生效 |
+| **M2 入口与界面** | `ui/config` 双入口、gateway 状态/切换页、可选最小权限 supervisor、切换中错误页 | 两个入口在 fnOS 实际可见；按钮切换与失败回滚可用；无任意命令执行面 |
+| **M3 构建与许可** | build-fpk 参数化、双树打包、KasmVNC 校验、许可、CI、文档、`deps.lock.json` | 干净环境按文档一键构建；`--no-desktop` 可用；仓库无第三方二进制 |
+| **M4 加固** | GPU 降级、无输入法/窗口管理预检、日志/状态、卸载清理、安全复核、长期运行 | 验收清单通过；剩余限制写入文档 |
+
+**M0 必测**：KasmVNC 1.5.2 参数与端口绑定；Electron 不创建第二 profile；Web/桌面共享登录与数据；OAuth 回调；中文输入；剪贴板；缩放；`ui/config` 渲染；执行用户不是 root。
+
+**M1 必测**：切换时端口/display 冲突；已有陌生进程占用；模式文件损坏；切换中 SIGTERM；切桌面失败回 Web；开机自恢复；Web 登录、上传、OAuth、WS 无回归。
+
+## 9. 主要风险与待决
+
+1. **WebSocket 前缀/iframe 路径**：已用临时前缀代理 + `#path=<前缀>/websockify` 验证通过；正式 gateway 的 token 路径与桌面 `/desktop/` 子路径已在 M1 验证（见 §12），Web 模式 `/_wb/ws` 经 gateway 101 升级并收到 daemon 事件。
+2. **桌面 OAuth 与登录态共享**：`xdg-open` → 包装脚本 → primary Electron 的 deep link 已测通；VNC 内 Chromium 打开登录页后再回调、Web/桌面共享登录态仍未完成全链路验证（M1 已用 HOME 软链保证两份模式指向同一 `.workbuddy`，不产生第二份 profile）。
+3. **Electron 资源复用**：已实测可行，且必须同时建立 `resources/app` 与 `resources/app.asar.unpacked` 两条软链；正式构建需回归检查。
+4. **输入法/窗口管理可用性**：当前开发机 openbox/fcitx5 存在且中文输入（`中文 `）验证通过；fnOS 默认是否具备仍需在目标机预检。
+5. **共享数据并发**：只靠模式互斥；残留旧业务进程或未知客户端可能造成双写，需要启动前端口/进程检查与文档约束。
+6. **GPL/许可与发行边界**：KasmVNC 与可选 openbox/fcitx5 的许可义务必须在发布前完成；不得把含官方运行时的自构建 fpk 放进公开 Release。
+7. **迁移范围**：默认排除 `workspace/sessions` 是 2026-12-24 的明确决定（见迁移方案）；若用户还要排除 `workspace` 其他内容，必须另行显式确认，不能默认扩大。
+
+## 10. 下一步
+
+1. M1 生命周期、状态机与 gateway 子路径已完成（2026-12-26，见 §12）；下一步进入 M2：`ui/config` 双入口、gateway 状态/切换页与切换按钮、可选最小权限 supervisor。
+2. 补齐 M0 收尾：真实账号登录与 VNC 内回调闭环、Web/桌面共享登录态全链路验证、目标机依赖预检、记录 CPU/冷启动耗时与打包体积。
+
+## 11. M0 PoC 实测记录（2026-12-26）
+
+- 脚本：`scripts/poc-desktop-m0.sh`（`up` / `status` / `stop`，非 root；全部运行文件隔离在 `--data-dir`；按 PID + starttime 精确停止）。
+- 环境：当前开发机 `fn-deepseek-harness` 用户，官方 `/opt/WorkBuddy`（5.11.8）树 + 补丁后 `runtime` + KasmVNC 1.5.2 解包（`/tmp/kasm152-extract`）+ openbox + fcitx5 + 系统 DBus 会话。
+- 通过项：KasmVNC 只监听 `127.0.0.1` 的 websocket/HTTP 端口；无 X-Frame-Options，iframe 可加载；临时前缀代理 + `#path` 片段可用；Electron 双软链资源复用（缺 `app.asar.unpacked` 软链会报 product.json 缺失）；不需 `--no-sandbox`（非 root，官方 chrome-sandbox 4755）；中文输入法（XTest 输入 `中文 `）；KasmVNC 1.5.2 自定义二进制剪贴板 type 180 双向同步；CDP remote resize `900x556 → 1150x760`；`workbuddy://` wrapper 回调被 primary Electron 识别为 OAuth return。
+- 未完成项：真实账号登录与 VNC 内浏览器回调闭环；Web/桌面共享登录态；正式 gateway token 子路径；`ui/config` 双入口（尚未实现）；目标 fnOS 应用中心包用户的依赖预检；CPU/冷启动耗时；打包与体积实测。
+
+## 12. M1 实施与实测记录（2026-12-26）
+
+实现位置：`fpk/base/cmd/main` 新增 §7.5 双模式状态机与生命周期（`mode-status` / `set-mode` / 互斥锁 / 目标预检 / 双后端启动停止 / 回滚 / 开机回退 / SIGTERM 回滚 / HOME 软链对齐）；`fpk/patched/app/gateway/server.mjs` 接入 `--mode-file`、`--state-file`，按 `etc/mode` 路由 `/` 与 `/desktop/`，切换阶段（`mode-state.json` 中 `switching`）返回 503 切换页，`/_wb/health` 输出模式/阶段/就绪状态。
+
+隔离测试环境：`/tmp/wb-gwtest`（`TRIM_APPDEST=/tmp/wb-gwtest/target`、`TRIM_PKGVAR=/tmp/wb-gwtest/var`、端口 gateway 48471 / web 48472 / desktop 46080 / CDP 49222、KasmVNC 1.5.2 解包 `/tmp/kasm152-extract`、官方 Electron `/opt/WorkBuddy`、openbox/fcitx5；`WB_BROWSER_BIN=/bin/false` 用于跳过真实无头浏览器）。所有改动只在临时副本与隔离数据目录运行，未触碰线上部署。
+
+| 场景 | 结果 |
+|---|---|
+| 双向切换连续 5 次 | 全部成功（web→desktop 约 3–5s；desktop→web 约 28–33s，其中约 20s 为假浏览器等待）；切换后无残留：web 模式无 X30 锁/socket、46080/49222 释放、仅 48472 adapter；desktop 模式无 48472 adapter、46080/49222 监听；gateway 始终同一 PID 常驻；`etc/mode`/`mode.prev`/`mode-state.json` 正确更新 |
+| 切换时端口/display 冲突 | 占用 46080 时 `set-mode desktop` 预检失败（0.13s），web 继续健康，外部进程存活 |
+| 已有陌生进程占用 | 停止状态下 48471 被外部监听时 `start` 拒绝启动且不杀外部进程；恢复后正常启动 |
+| 模式文件损坏 | `etc/mode` 写入非法值后 gateway `/_wb/health` 503、`/<token>/` 返回 503「模式文件不可用」；`set-mode desktop` 按 `mode.prev`/`web` 归一化后成功切换并写 `mode-error.log` |
+| 切换中 SIGTERM | `stopping-old` 阶段发送 TERM：进程退出码 143，自动停半启动目标、恢复原模式；`mode-state.json` 为 `ready`（reason 记录 interrupted），health 正常，无 display 残留 |
+| 切桌面失败回 Web / 开机自恢复 | 开机时 46080 被占：desktop 预检失败 → 自动写 `etc/mode=web` 并启动 web（23s，含假浏览器等待）；运行中切换失败则预检直接拒绝保持 web |
+| 崩溃后恢复 | desktop 模式下 `kill -9` gateway/Electron/Xkasmvnc 并留下 X30 锁与 pid 文件；再次 `start` 自动清理残留并恢复 desktop（约 15s），health ready |
+| 空库保护 | 移走 `workbuddy.db` 后 `start` 拒绝启动（0.16s）且无监听；恢复 DB 后正常启动 |
+| 旧版/陌生进程不被误杀 | 开发机原有 `/opt/WorkBuddy`（pid 2661767）与 fygo-browser 的 Xkasmvnc（pid 522941）在 5 次切换、停止/启动、崩溃恢复后仍存活；宿主 DSH 进程不受影响 |
+| Web 回归 smoke | 经 gateway：`/<token>/` 200 且下发 HttpOnly cookie、title「WorkBuddy」；`/<token>/_wb/health` ready；`/_wb/shim.js` 200（34KB）；免 token OAuth 回调 `/_wb/<id>/oauth/callback` 到达 adapter（无 state 返回 400 授权未完成页，而非 401）；`/_wb/ws` 带 cookie 返回 101 并收到 daemon 事件；无 cookie 401；跨 Origin 403。桌面模式 `/token/desktop/` 200（noVNC 页面并注入 `#path=<token>/desktop/websockify`），`/token/` 返回 503 指引页 |
+
+修复的实现问题：
+- gateway `tokenInPath()` 切片少一位导致 `/token/desktop/` 被误判为 Web 入口（所有桌面入口 503）；
+- `flock` fd 被后台子进程/`dbus-daemon` 继承，导致后续切模式误报锁占用（后台启动统一 `9>&-`）；
+- daemon 子进程清理不能按包用户名或宽泛路径匹配（会误杀宿主/旧作业），改为仅本实例路径/profile/`WB_DATA_DIR` 环境精确匹配；
+- Web 模式可能在 `home/.workbuddy` 生成真实目录；Web/桌面启动前统一合并缺失项到 `$TRIM_PKGVAR/.workbuddy`（canonical 优先）并替换为软链，避免第二份 profile。
+
+遗留（转入后续阶段）：真实账号登录/上传等交互式 Web 回归与 Web/桌面共享登录态全链路（M0 收尾）；`ui/config` 双入口与状态页按钮（M2）；打包/许可（M3）；目标 fnOS 依赖与资源实测（M0/M4）。

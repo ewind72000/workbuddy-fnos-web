@@ -4,6 +4,12 @@
 #   sudo bash rollback-workbuddy.sh [--dry-run] [--no-start]
 #   sudo bash rollback-workbuddy.sh --restore-rewrite-backup <backup-dir> [--dry-run]
 #
+# --migration:
+#   delegate to scripts/migrate-workbuddy-engine.py --rollback (only for the
+#   v2 generic migration state at <data>/migration/state.json); supports
+#   --dry-run / --force-discard-writes / --force-forget-source and does not
+#   require root when the current user can access the paths.
+#
 # Default mode restores the OLD desktop-streaming WorkBuddy profile:
 #   * Case A (before the symlink switch): old paths are untouched -> just stop
 #     the new app (if running) and start the old one.
@@ -58,19 +64,40 @@ PAIRS=(
 DRY=0
 NO_START=0
 RESTORE_BACKUP=""
+MIGRATION=0
+ENGINE_ARGS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY=1 ;;
         --no-start) NO_START=1 ;;
+        --migration) MIGRATION=1 ;;
+        --force-discard-writes|--force-forget-source|--yes) ENGINE_ARGS+=("$1") ;;
         --restore-rewrite-backup)
             shift; [ $# -gt 0 ] || { echo "--restore-rewrite-backup needs a directory" >&2; exit 2; }
             RESTORE_BACKUP="$1" ;;
-        -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
 done
+
+if [ "$MIGRATION" = "1" ]; then
+    if [ -n "$RESTORE_BACKUP" ]; then
+        echo "ERROR: --migration 不能与 --restore-rewrite-backup 同用" >&2
+        exit 2
+    fi
+    SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+    ENGINE="${WB_MIGRATION_ENGINE:-$SCRIPT_DIR/migrate-workbuddy-engine.py}"
+    PY="${WB_MIGRATION_PYTHON:-python3}"
+    [ -f "$ENGINE" ] || { echo "ERROR: 找不到迁移引擎: $ENGINE" >&2; exit 1; }
+    MIG_ARGS=(--rollback)
+    if [ -n "${WB_DATA_DIR:-}" ]; then
+        MIG_ARGS+=(--target-data "$WB_DATA_DIR")
+    fi
+    [ "$DRY" = "1" ] && MIG_ARGS+=(--dry-run)
+    exec "$PY" "$ENGINE" "${MIG_ARGS[@]}" "${ENGINE_ARGS[@]}"
+fi
 
 if [ "$(id -u)" != "0" ]; then
     echo "ERROR: 必须以 root 运行（sudo bash $0）" >&2

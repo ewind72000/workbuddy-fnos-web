@@ -44,7 +44,8 @@ const RES_ROOT = process.env.WB_RES_DIR || path.join(INSTALL_ROOT, 'build/root/o
 const NODE_RUNTIME = process.env.WB_NODE_BIN || process.execPath;
 const DAEMON_LAUNCHER = path.join(HERE, 'daemon-entry.cjs');
 const DATA_ROOT = process.env.WB_DATA_DIR || path.join(INSTALL_ROOT, 'build/data');
-const LISTEN_PORT = Number(process.env.WB_PORT || 28471);
+const LISTEN_PORT = Number(process.env.WB_PORT || 28472);
+const LISTEN_HOST = process.env.WB_HOST || '127.0.0.1';
 const AUTH_TOKEN = process.env.WB_TOKEN || '';
 const UI_ROOT = path.join(APP_ROOT, 'renderer');
 const UI_REAL_ROOT = (() => {
@@ -1370,8 +1371,8 @@ wsServer.on('connection', (ws, req) => {
 // ============================================================================
 // 14. 启动
 // ============================================================================
-httpServer.listen(LISTEN_PORT, '0.0.0.0', () => {
-  writeLog(`WorkBuddy NAS adapter listening on http://0.0.0.0:${LISTEN_PORT}`);
+httpServer.listen(LISTEN_PORT, LISTEN_HOST, () => {
+  writeLog(`WorkBuddy NAS adapter listening on http://${LISTEN_HOST}:${LISTEN_PORT}`);
   writeLog(`app=${APP_ROOT}`);
   writeLog(`renderer=${UI_ROOT}`);
   writeLog(`data=${DATA_ROOT}`);

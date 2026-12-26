@@ -4,6 +4,10 @@
 
 > 本项目为社区独立实现，与腾讯及其关联公司无关，也未获其赞助或认可，详见 [NOTICE](NOTICE)。
 
+> 截至 2026-12-26，当前代码已实现纯 Web 与 Web + 桌面双模式（M1 状态机与双后端已落地）：以下为规划 / 已实施文档：
+> - [双模式改造方案（Web + 桌面）](docs/dual-mode-plan.md)（M0 PoC 部分验证；M1 已实施并有开发机隔离实测记录；M2–M4 尚未实施）
+> - [通用数据迁移方案](docs/migration-plan.md)（通用迁移引擎与统一入口已按方案实施）
+
 ## 特点
 
 - **纯 Node Web 适配**：adapter 用 HTTP + WebSocket 桥接守护进程的 stdio JSON-RPC，浏览器加载官方 renderer 与原创 `shim.js`，桌面专属能力平滑降级。
@@ -29,7 +33,7 @@ adapter（adapter/server.mjs）── stdio JSON-RPC ──▶ runtime/main/daem
 ```
 fpk/base/                  fnOS 应用包骨架：manifest、cmd/（生命周期与安装回调）、wizard/（安装向导）、config/、ui/
 fpk/patched/app/adapter/   适配层源码：server.mjs、daemon-entry.cjs、shim.js
-scripts/                   构建、部署、迁移、路径重写、回滚、演练脚本
+scripts/                   构建、部署、迁移、路径重写、回滚、演练脚本、M0 桌面 PoC 启动器（poc-desktop-m0.sh）
 tests/callback-bridge/     MCP OAuth 回调桥与 WebSocket RPC 的自测/探针脚本
 ```
 
@@ -73,18 +77,28 @@ sudo bash scripts/deploy-workbuddy-fpk-layout.sh --token '<32 位随机串>' \
 
 ## 迁移旧版数据
 
-在新应用已安装且停止、旧 WorkBuddy 已停止、没有自动化在运行的维护窗口内执行：
+统一入口 `scripts/migrate-workbuddy-data.sh` 是 `scripts/migrate-workbuddy-engine.py` 的薄包装（旧 root/rsync/软链脚本保留为 `scripts/migrate-workbuddy-data-legacy.sh`，仅供旧回滚参考）。**默认只读预检，不改任何数据**；写操作必须显式 `--apply --yes`：
 
 ```bash
-sudo bash scripts/migrate-workbuddy-data.sh [选项]
+# 默认 --preflight 只读；可先 --dry-run 看将复制/改写/排除的清单
+sudo bash scripts/migrate-workbuddy-data.sh --preflight
+sudo bash scripts/migrate-workbuddy-data.sh --dry-run
+# 确认预检通过且维护窗口内旧服务已停后
+sudo bash scripts/migrate-workbuddy-data.sh --apply --yes
+# 迁移校验 / 断点续跑 / 恢复（恢复会先校验迁移后是否被新写入）
+bash scripts/migrate-workbuddy-data.sh --verify-only
+bash scripts/migrate-workbuddy-data.sh --resume
+bash scripts/migrate-workbuddy-data.sh --rollback --dry-run
+bash scripts/migrate-workbuddy-data.sh --rollback --force-discard-writes
 ```
 
-- 目标数据目录默认 `/vol2/@appdata/workbuddy`（`WB_DATA_DIR` 覆盖）；源为主目录下的 `.workbuddy` 等旧 profile（`WB_LEGACY_HOME` 覆盖，默认 `/home/user`）。
-- 选项：`--skip-stop-old`、`--skip-symlink`、`--skip-restored-auth`、`--allow-running-automation`、`--allow-autostart`、`--at-rest <file>`（at-rest 引导材料，默认日志目录下 `secrets/at-rest-logger.json`）。
-- 不会复制 `~/.workbuddy/workspace/sessions/`（历史文件回滚快照，小文件极多且体积大），旧快照留在原盘；其余目录成对同步并校验。
-- 对已还原数据根做就地授权（`chown` + 上级目录遍历 ACL `u:workbuddy:--x`，失败则回退 `chmod` 并记录原模式），供仍含旧绝对路径的会话/工作区继续访问。
-- 把 at-rest 引导材料放到 `<数据目录>/etc/at-rest-logger.json`（600），否则旧的 `$wbEncrypted` 凭据字段无法解密。
-- 默认把 4 个旧路径切换为指向新数据目录的过渡软链（`.workbuddy`、`WorkBuddy`、`.codebuddy`、`.config/WorkBuddy`）。
+- 自动探测旧 home（`--source-home` / `WB_LEGACY_HOME` / 当前用户 / 候选扫描）与目标数据目录（`--target-data` / `WB_DATA_DIR` / fnOS 包环境）；不对 `/home/user` 或 `/vol2/...` 做硬编码依赖。多候选或权限、空间门禁不通过时默认失败并说明，不擅自降级。
+- **默认排除整个 `~/.workbuddy/workspace/sessions/` 子树**（方案 C，2026-12-24 已确认；历史文件回滚快照，小文件 140 万级、64K 簇下元数据可膨胀到约 84GiB）；数据库里的 `sessions` 表仍迁移并改写路径。需要快照时加 `--include-workspace-sessions`（必须过空间门禁）。
+- 选项：`--source auto|deb|web-fpk|docker`、`--include-workspace-sessions`、`--include-extras`、`--exclude-extra PATH`、`--at-rest FILE | --allow-missing-at-rest`、`--copy-external PATH`、`--map OLD=NEW`、`--authorize-external PATH`、`--rewrite-prompts`（默认不改提示词；用了会生成 prompt-diff 并需确认）、`--allow-running-automation`、`--stop-legacy`、`--disable-autostart | --allow-autostart`、`--merge-existing`、`--force-discard-writes`、`--force-forget-source`。
+- 旧参数 `--skip-stop-old` / `--skip-symlink` / `--skip-restored-auth` 仅按 no-op 兼容：新引擎默认不停旧服务、不建软链、不就地授权旧恢复目录。
+- 显式 chown 到服务用户（默认 `workbuddy:workbuddy`，`--service-user` 覆盖）、凭据目录 700 / 文件 600；凭据、DB 一致性快照、备份、状态文件与报告放在 `<数据目录>/migration/`。v2 引擎不创建旧版 4 条过渡软链。外部路径不在旧 home 内时先按 `--copy-external` 复制或 `--map` 映射，未处理的外部引用默认阻断（不批量授权上级目录）。
+- at-rest 引导材料：优先 `--at-rest <file>`，其次 `<日志目录>/secrets/at-rest-logger.json`；都缺时预检失败，显式 `--allow-missing-at-rest` 才通过并记警告。
+- 迁移状态机持久化到 `<数据目录>/migration/state.json`，支持 `--resume`、`--verify-only`、`--rollback`；回报 `migration/report.json`、`migration/rollback-report.json`。
 
 ## 启动与访问
 
@@ -95,7 +109,17 @@ curl -s http://127.0.0.1:28471/_wb/health
 
 浏览器打开 `http://<NAS_IP>:28471/<令牌>/`（安装后飞牛桌面图标会自动携带令牌）。
 
-`cmd/main` 子命令：`start | stop | restart | status | status-all | browser-start | browser-stop | browser-status`。
+双模式（Web + 桌面）在同一端口由常驻 gateway 分发：Web 模式访问 `http://<NAS_IP>:28471/<令牌>/`；桌面模式访问 `http://<NAS_IP>:28471/<令牌>/desktop/`（桌面模式下根入口会返回 503 指引页，不自动转发）。
+
+```bash
+# 查看模式、切换阶段、gateway 与各后端健康状态
+sudo bash /var/apps/workbuddy/cmd/main mode-status
+# 热切换（服务运行时：停旧后端 → 起新后端 → 预检/回滚；服务停止时：保存下次启动模式）
+sudo bash /var/apps/workbuddy/cmd/main set-mode desktop   # 或 web
+curl -s http://127.0.0.1:28471/_wb/health
+```
+
+`cmd/main` 子命令：`start | stop | restart | status | status-all | mode-status | set-mode <web|desktop> | browser-start | browser-stop | browser-status`。
 
 ## 路径重写与收尾
 
@@ -110,7 +134,7 @@ sudo bash scripts/finalize-workbuddy-paths.sh --remove-symlinks-only # 只移除
 重写范围（`scripts/rewrite-workbuddy-paths.py`）：
 
 - SQLite `workbuddy.db`：`sessions.cwd`、`workspaces.path`、`automations.cwds`、`spaces.primary_folder_path` / `spaces.create_folder_path`、`space_folders.path`、`automation_runs.source_cwd` 与 `automation_runs.runs_json` 中嵌套的 `cwd`。
-- 白名单键名的 `*.json` 文件（`cwd`、`path`、`workdir`、`workspacePath`、`projectPath`、`folderPath`、`sourceCwd`、`cwds`、`paths` 等）以及插件注册表 `plugins/known_marketplaces.json`、`plugins/installed_plugins.json`。
+- 白名单键名的 `*.json` 文件（`cwd`、`path`、`workdir`、`workspacePath`、`projectPath`、`folderPath`、`sourceCwd`、`cwds`、`paths` 等）、无 `.json` 后缀的 `.skill-list-cache` 缓存，以及插件注册表 `plugins/known_marketplaces.json`、`plugins/installed_plugins.json`。
 - 绝不触碰：对话正文、提示词、日志、`*.jsonl` 转录、文件历史；非白名单键下的裸字符串保持原样。
 
 独立用法：
@@ -133,11 +157,15 @@ bash scripts/rehearse-rewrite-db.sh [scratch-dir]
 ## 回滚
 
 ```bash
-sudo bash scripts/rollback-workbuddy.sh [--dry-run] [--no-start]                 # 退回旧桌面版
+# v2 通用迁移引擎回滚（按 <数据目录>/migration/state.json；默认拒绝丢弃迁移后的新写入）
+WB_DATA_DIR=/var/apps/workbuddy/var sudo bash scripts/rollback-workbuddy.sh --migration --dry-run
+WB_DATA_DIR=/var/apps/workbuddy/var sudo bash scripts/rollback-workbuddy.sh --migration --force-discard-writes
+# 旧桌面流式版回滚（旧 root/软链流程仍保留）
+sudo bash scripts/rollback-workbuddy.sh [--dry-run] [--no-start]
 sudo bash scripts/rollback-workbuddy.sh --restore-rewrite-backup <备份目录> [--dry-run]  # 保留新应用，只恢复重写前的 DB/JSON
 ```
 
-回滚会停掉新服务、移除 4 条过渡软链、把 `.pre-migration` 目录还原回去、撤销对已还原数据根的就地授权（chown / ACL / 原 chmod 模式），再按需启动旧版。
+`--migration` 委托 `migrate-workbuddy-engine.py --rollback`：停新服务（dry-run 不停）、移除迁移新建树并还原迁移前备份/自启动备份、恢复 at_rest、清理迁移新建空目录；若迁移后目标有写入/删除，默认拒绝，须先备份并显式 `--force-discard-writes`。旧模式回滚会停掉新服务、移除 4 条过渡软链、把 `.pre-migration` 目录还原回去、撤销对已还原数据根的就地授权（chown / ACL / 原 chmod 模式），再按需启动旧版。
 
 ## 常用环境变量
 
@@ -167,12 +195,31 @@ sudo bash scripts/rollback-workbuddy.sh --restore-rewrite-backup <备份目录> 
 | `ws_rpc.mjs` / `ws_rpc_tailscale.mjs` / `ws_probe.mjs` | 经 `/_wb/ws` 调用守护进程 RPC 的命令行客户端与探针 |
 | `pilot_mcp.py` / `dryrun_env.py` / `external_probe*.py` | MCP 列表、OAuth 基址日志查看与外部 OAuth 元数据/DCR 探测 |
 
+迁移引擎自测（临时夹具，不触碰线上数据；见 `tests/migration/`）：
+
+```bash
+bash tests/migration/selftest_migration.sh
+```
+
+M0 桌面 PoC（开发验证，不是生产入口；用官方 Electron 树 + 补丁后的 runtime + KasmVNC 1.5.2 + openbox/fcitx5，全部运行在独立的 `--data-dir` 下）：
+
+```bash
+scripts/poc-desktop-m0.sh up --data-dir /tmp/workbuddy-m0-data \
+  --runtime /tmp/workbuddy-m0/runtime --kasm-root /tmp/kasm152-extract
+scripts/poc-desktop-m0.sh status --data-dir /tmp/workbuddy-m0-data
+scripts/poc-desktop-m0.sh stop --data-dir /tmp/workbuddy-m0-data
+```
+
+M1 双模式状态机的开发机实测记录（连续切换无残留、陌生端口占用、模式文件损坏、切换中 SIGTERM、桌面失败回 Web、崩溃后自恢复、空库保护、旧进程不被误杀、Web 路由/健康/WS/OAuth 回调 smoke）见 [双模式改造方案 §12](docs/dual-mode-plan.md#12-m1-实施与实测记录2026-12-26)。
+
 ## 已知限制与升级
 
 - 当前适配 **5.11.8**；升级时替换官方 deb、更新 `fpk/base/manifest` 的 `version`，并核对 `fpk/base/cmd/install_callback` 里的运行时/可执行文件清单与 `scripts/build-fpk.sh` 的校验路径。
 - 运行时补丁按函数名唯一匹配：若新版本改动导致锚点不唯一或缺失，`patch_runtime_server.py` 会显式失败退出（退出码 2），不会静默产出半成品。
-- 部署脚本的 `/vol2/@app*` 路径与 `/var/apps/<app>` 布局为硬编码；迁移/重写脚本另有 `WB_*` 环境变量可覆盖数据目录与旧家目录。
+- 部署脚本的 `/vol2/@app*` 路径与 `/var/apps/<app>` 布局仍为默认假设；迁移引擎已支持自动探测旧 home/目标及 `WB_*` 环境变量/参数覆盖。
 - 仅支持 x86_64 且没有 Xvfb 回退路径；跨公网访问建议放在 TLS 反向代理或 VPN 之后，并把 `WB_OAUTH_REDIRECT_BASE` 设为浏览器可达地址。
+- 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径已实现并在开发机隔离目录验证；`ui/config` 双入口与切换按钮、状态页（M2）、KasmVNC/Electron 打包与许可（M3）尚未实施。
+- M0 剩余项（真实账号登录与 VNC 内回调闭环、Web/桌面共享登录态全链路、目标 fnOS 依赖预检、CPU/冷启动耗时与安装体积实测）尚未完成；当前 Web/桌面回归只覆盖路由、健康、WS、OAuth 回调与入口，真实登录与界面内上传未在本次自动化冒烟中执行。
 
 ## 安全说明
 

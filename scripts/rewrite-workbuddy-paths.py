@@ -58,6 +58,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -80,6 +81,7 @@ def home_mappings(home_prefix=None):
         (f"{hp}/.config/WorkBuddy", "/home/.config/WorkBuddy"),  # longest first!
         (f"{hp}/.workbuddy", "/.workbuddy"),
         (f"{hp}/.codebuddy", "/home/.codebuddy"),
+        (f"{hp}/.local/share/CodeBuddyExtension", "/home/.local/share/CodeBuddyExtension"),
         (f"{hp}/WorkBuddy", "/workspace/WorkBuddy"),
     ]
 
@@ -105,20 +107,44 @@ SKIP_JSON_DIRS = {
     "workspace",
 }
 JSON_MAX_BYTES = 4 * 1024 * 1024
-JSON_STRING_KEYS = {"cwd", "path", "workdir", "workspacePath", "projectPath",
-                    "folderPath", "sourceCwd"}
-JSON_LIST_KEYS = {"cwds", "paths"}
-JSON_ROOTS = [".workbuddy", "home/.config/WorkBuddy", "home/.codebuddy"]
+JSON_STRING_KEYS = {
+    "cwd", "path", "workdir", "workspacePath", "projectPath", "folderPath",
+    "sourceCwd", "filePath", "iconUrl", "icon_url", "scopeKey",
+    "primaryFolderPath", "absolutePath", "iconLocalPath", "sourcePath",
+    "targetPath", "sourceDir", "installPath", "installLocation", "localPath",
+    "target", "to", "ref",
+}
+JSON_LIST_KEYS = {"cwds", "paths", "workdirs"}
+JSON_ROOTS = [".workbuddy", "home/.config/WorkBuddy", "home/.codebuddy",
+              "home/.local/share/CodeBuddyExtension"]
+# 少数 WorkBuddy JSON 缓存没有 .json 后缀，但结构同样是白名单键值对象。
+JSON_EXTRA_NAMES = {".skill-list-cache"}
 
 
-def build_map(root: str, res_root: str, home_prefix=None):
+def build_map(root: str, res_root: str, home_prefix=None, extra_mappings=None):
     root = root.rstrip("/")
     res_root = res_root.rstrip("/")
     m = [(old, root + suffix) for old, suffix in home_mappings(home_prefix)]
-    # resource mappings come last: old prefixes start with /opt/WorkBuddy, so
-    # they never collide with the legacy home prefix rules above.
-    m.append((RES_SUBPREFIX, res_root + "/app.asar.unpacked"))
-    m.append((RES_PREFIX, res_root))
+    # `local-file://local<old-home>/...` is what local_skills.icon_url uses.
+    m.extend(
+        (f"local-file://local{old}", f"local-file://local{new}")
+        for old, new in list(m)
+    )
+    for old, new in extra_mappings or []:
+        old = str(old).rstrip("/")
+        new = str(new).rstrip("/")
+        if old and new:
+            m.append((old, new))
+    # Longest old prefix first (boundary matches then cannot steal a longer
+    # external/restore-root mapping).  Resource mappings stay after generic
+    # ones: rewrite_str() deliberately excludes them for general fields.
+    generic = [(old, new) for old, new in m
+               if old not in (RES_PREFIX, RES_SUBPREFIX)]
+    generic.sort(key=lambda p: len(p[0]), reverse=True)
+    m = generic + [
+        (RES_SUBPREFIX, res_root + "/app.asar.unpacked"),
+        (RES_PREFIX, res_root),
+    ]
     return m
 
 
@@ -134,12 +160,70 @@ def rewrite_prefix_str(value, mapping) -> tuple[str, bool]:
     return value, False
 
 
+def _rewrite_generic_prefix(value: str, mapping):
+    for old, new in mapping:
+        if old in (RES_PREFIX, RES_SUBPREFIX):
+            continue
+        if value == old:
+            return new, True
+        if value.startswith(old) and value[len(old):len(old) + 1] == "/":
+            return new + value[len(old):], True
+    return value, False
+
+
 def rewrite_str(value: str, mapping) -> tuple[str, bool]:
-    # Generic JSON / SQLite fields: HOME_PREFIX rules only (an old session cwd
-    # under /opt/WorkBuddy is still a user path, not a resource reference).
-    if not isinstance(value, str) or not value.startswith(HOME_PREFIX):
+    """Generic JSON / SQLite string field.
+
+    Handles legacy home, local-file://local<home>, explicit --map/--copy-external
+    mappings, and the ``workdir:<path>`` entries used by conversation-list.json.
+    Resource mappings (/opt/WorkBuddy) are intentionally excluded here.
+    """
+    if not isinstance(value, str):
         return value, False
-    return rewrite_prefix_str(value, mapping)
+    new, changed = _rewrite_generic_prefix(value, mapping)
+    if changed:
+        return new, True
+    if value.startswith("workdir:"):
+        rest, changed = _rewrite_generic_prefix(value[len("workdir:"):], mapping)
+        if changed:
+            return "workdir:" + rest, True
+    return value, False
+
+
+def _generic_old_prefixes(mapping):
+    return [old for old, _new in mapping
+            if old not in (RES_PREFIX, RES_SUBPREFIX)]
+
+
+def contains_generic_prefix(text, mapping) -> bool:
+    if not isinstance(text, str):
+        return False
+    return any(old and old in text for old in _generic_old_prefixes(mapping))
+
+
+def count_generic_prefix_hits(text, mapping) -> int:
+    if not isinstance(text, str):
+        return 0
+    n = 0
+    for old in _generic_old_prefixes(mapping):
+        if old:
+            n += text.count(old)
+    return n
+
+
+def rewrite_embedded_str(value, mapping) -> tuple[str, bool]:
+    """Prefix rewrite inside free-form user prompt text (only --rewrite-prompts)."""
+    if not isinstance(value, str):
+        return value, False
+    changed = False
+    for old, new in mapping:
+        if old in (RES_PREFIX, RES_SUBPREFIX) or not old:
+            continue
+        pattern = re.compile(re.escape(old) + r"(?=/|$|[^A-Za-z0-9_.-])")
+        value, n = pattern.subn(lambda _m, new=new: new, value)
+        if n:
+            changed = True
+    return value, changed
 
 
 def rewrite_json_containers(value, mapping):
@@ -156,6 +240,9 @@ def rewrite_json_containers(value, mapping):
         for item in value:
             if isinstance(item, (dict, list)):
                 nv, n = rewrite_json_containers(item, mapping)
+            elif isinstance(item, str) and item.startswith("workdir:"):
+                nv, ch = rewrite_str(item, mapping)
+                n = int(ch)
             else:
                 nv, n = item, 0
             out.append(nv)
@@ -193,6 +280,17 @@ def rewrite_json_value(value, mapping):
                 total += ch
             elif k in JSON_LIST_KEYS and isinstance(v, list):
                 nv, ch = rewrite_json_value(v, mapping)
+                out[k] = nv
+                total += ch
+            elif k == "space" and isinstance(v, dict):
+                nv, ch = rewrite_json_value(v, mapping)
+                name = v.get("name")
+                if isinstance(name, str):
+                    nn, nh = rewrite_str(name, mapping)
+                    if nh:
+                        nv = dict(nv)
+                        nv["name"] = nn
+                        ch += 1
                 out[k] = nv
                 total += ch
             elif isinstance(v, dict):
@@ -376,9 +474,11 @@ def restore_sidecar_owner(db_path, owner_uid, owner_gid):
     return restored
 
 
-def rewrite_db(db_path, mapping, apply: bool, verbose=True):
+def rewrite_db(db_path, mapping, apply: bool, verbose=True,
+               rewrite_prompts=False, prompt_diff=None):
     """Return dict: {"changes": {table.col: count}, "rows_changed": ...}"""
-    result = {"changes": {}, "error": None, "samples": [], "sidecars_restored": []}
+    result = {"changes": {}, "error": None, "samples": [], "sidecars_restored": [],
+              "prompt_hits": 0, "prompt_changed": 0}
     if not os.path.exists(db_path):
         result["error"] = f"database not found: {db_path}"
         return result
@@ -405,15 +505,41 @@ def rewrite_db(db_path, mapping, apply: bool, verbose=True):
             ("spaces", "create_folder_path", "str"),
             ("space_folders", "path", "str"),
             ("automations", "cwds", "json_arr"),
+            ("automations", "prompt", "str_embedded"),
             ("automation_runs", "source_cwd", "str"),
             ("automation_runs", "runs_json", "json_cwd"),
+            ("automation_runs", "thread_title", "str"),
+            ("automation_delivery_outbox", "payload_json", "json_cwd"),
+            ("local_skills", "file_path", "str"),
+            ("local_skills", "description", "str"),
+            ("local_skills", "meta_json", "json_cwd"),
+            ("local_skills", "icon_url", "str"),
+            ("migration_meta", "value", "json_cwd"),
+            ("workspace_trust_decisions", "workspace_key", "str"),
         ]
+        prompt_rows = []
         pending = []  # (table, col, kind, rowid, old, new) -- FULL values
         for table, col, kind in plan:
             if table not in tables:
                 continue
             cols = db_columns(conn, table)
             if col not in cols:
+                continue
+            if kind == "str_embedded":
+                # Free-form user prompt: only reported by default; the
+                # --rewrite-prompts opt-in changes it with a diff record.
+                for rowid, raw in conn.execute(
+                        f"SELECT rowid, {col} FROM {table} WHERE {col} IS NOT NULL"):
+                    if not isinstance(raw, str) or not contains_generic_prefix(raw, mapping):
+                        continue
+                    result["prompt_hits"] += 1
+                    if rewrite_prompts:
+                        new, ch = rewrite_embedded_str(raw, mapping)
+                        if ch and new != raw:
+                            pending.append((table, col, "prompt", rowid, raw, new))
+                            prompt_rows.append((rowid, raw, new))
+                            result["changes"][f"{table}.{col}"] = (
+                                result["changes"].get(f"{table}.{col}", 0) + 1)
                 continue
             rows = conn.execute(f"SELECT rowid, {col} FROM {table} WHERE {col} IS NOT NULL").fetchall()
             changed = 0
@@ -472,10 +598,18 @@ def rewrite_db(db_path, mapping, apply: bool, verbose=True):
                         if not isinstance(parsed, (list, dict)):
                             raise ValueError(
                                 f"refusing to write non-container {table}.{col} rowid={rowid}")
-                        if len(new) < len(old):
+                        try:
+                            expected, _ = rewrite_json_value(json.loads(old), mapping)
+                        except Exception as exc:
                             raise ValueError(
-                                f"refusing to shrink {table}.{col} rowid={rowid}: "
-                                f"{len(old)} -> {len(new)} chars")
+                                f"refusing to rewrite invalid {table}.{col} rowid={rowid}: {exc}")
+                        if parsed != expected:
+                            raise ValueError(
+                                f"refusing structural JSON change {table}.{col} rowid={rowid}")
+                    elif kind == "prompt":
+                        if not isinstance(new, str) or new.strip() == "":
+                            raise ValueError(
+                                f"refusing to write empty prompt {table}.{col} rowid={rowid}")
                     elif kind == "json_arr":
                         try:
                             parsed = json.loads(new)
@@ -498,10 +632,13 @@ def rewrite_db(db_path, mapping, apply: bool, verbose=True):
                         except Exception as exc:
                             raise ValueError(
                                 f"read-back {table}.{col} rowid={rowid} unparsable: {exc}")
-                        if len(got[0]) < len(old):
+                        if json.loads(got[0]) != json.loads(new):
                             raise ValueError(
-                                f"read-back {table}.{col} rowid={rowid} shrank: "
-                                f"{len(old)} -> {len(got[0])} chars")
+                                f"read-back {table}.{col} rowid={rowid} structural mismatch")
+                    elif kind == "prompt":
+                        if got[0] != new or not got[0]:
+                            raise ValueError(
+                                f"read-back mismatch after prompt update {table}.{col} rowid={rowid}")
                 conn.commit()
             except Exception as exc:  # roll back on any failure
                 conn.rollback()
@@ -509,6 +646,14 @@ def rewrite_db(db_path, mapping, apply: bool, verbose=True):
                 return result
             result["verified_rows"] = len(pending)
             result["verified_runs_json"] = sum(1 for p in pending if p[2] == "json_cwd")
+            result["prompt_changed"] = len(prompt_rows)
+            if prompt_diff:
+                with open(prompt_diff, "w", encoding="utf-8") as fh:
+                    fh.write("# --rewrite-prompts diff (old/new preamble; values not redacted)\n")
+                    for rowid, old, new in prompt_rows:
+                        fh.write(f"\n## automation prompt rowid={rowid}\n")
+                        fh.write(f"OLD ({len(old)} chars):\n{old}\n")
+                        fh.write(f"NEW ({len(new)} chars):\n{new}\n")
         result["rows_changed"] = len(pending)
         return result
     finally:
@@ -526,7 +671,8 @@ def validate_db_content(db_path):
     A zero residue count alone cannot detect a damaged write; verify that every
     runs_json / cwds value is still valid JSON of the expected type.
     """
-    out = {"ok": True, "issues": [], "runs_json_rows": 0, "cwds_rows": 0}
+    out = {"ok": True, "issues": [], "runs_json_rows": 0, "cwds_rows": 0,
+           "json_extra_rows": 0}
     if not os.path.exists(db_path):
         out["ok"] = False
         out["issues"].append("database missing")
@@ -581,6 +727,36 @@ def validate_db_content(db_path):
                     if len(out["issues"]) < 50:
                         out["issues"].append(
                             f"automations.cwds rowid={rowid} not list: {type(val).__name__}")
+        for table, col in (
+                ("local_skills", "meta_json"),
+                ("migration_meta", "value"),
+                ("automation_delivery_outbox", "payload_json"),
+                ("automation_runs", "runs_json"),
+                ("automations", "cwds")):
+            if table not in tables or col not in db_columns(conn, table):
+                continue
+            for rowid, raw in conn.execute(
+                    f"SELECT rowid, {col} FROM {table} WHERE {col} IS NOT NULL"):
+                if table == "automation_runs" and col == "runs_json":
+                    continue  # already counted above
+                if table == "automations" and col == "cwds":
+                    continue
+                if not isinstance(raw, str):
+                    continue
+                out["json_extra_rows"] += 1
+                try:
+                    val = json.loads(raw)
+                except Exception as exc:
+                    out["ok"] = False
+                    if len(out["issues"]) < 50:
+                        out["issues"].append(
+                            f"{table}.{col} rowid={rowid} unparsable: {exc}")
+                    continue
+                if not isinstance(val, (dict, list)):
+                    out["ok"] = False
+                    if len(out["issues"]) < 50:
+                        out["issues"].append(
+                            f"{table}.{col} rowid={rowid} not container: {type(val).__name__}")
     finally:
         try:
             conn.close()
@@ -602,7 +778,7 @@ def iter_json_files(root):
             dirnames[:] = [d for d in dirnames
                            if d not in SKIP_JSON_DIRS and not os.path.islink(os.path.join(dirpath, d))]
             for name in filenames:
-                if not name.endswith(".json"):
+                if not (name.endswith(".json") or name in JSON_EXTRA_NAMES):
                     continue
                 path = os.path.join(dirpath, name)
                 try:
@@ -616,6 +792,7 @@ def iter_json_files(root):
 
 def scan_json_files(root, mapping, apply: bool):
     files = []
+    unhandled = []
     total = 0
     for path in iter_json_files(root):
         try:
@@ -632,6 +809,16 @@ def scan_json_files(root, mapping, apply: bool):
                     st = os.stat(path)
                 except OSError:
                     continue
+                bak = path + ".bak-pathrewrite"
+                if not os.path.exists(bak):
+                    try:
+                        shutil.copy2(path, bak)
+                        preserve_owner(bak, st)
+                    except OSError:
+                        # no backup -> do not modify this file
+                        files.pop()
+                        total -= count
+                        continue
                 tmp = path + ".rewrite.tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:
                     fh.write(new_text)
@@ -642,7 +829,10 @@ def scan_json_files(root, mapping, apply: bool):
                 preserve_owner(tmp, st)
                 os.replace(tmp, path)
                 preserve_owner(path, st)
-    return {"files": files, "hits": total}
+        leftover = count_generic_prefix_hits(new_text, mapping)
+        if leftover:
+            unhandled.append({"path": path, "hits": leftover})
+    return {"files": files, "hits": total, "unhandled": unhandled}
 
 
 def shutil_copymode(src, dst):
@@ -830,6 +1020,12 @@ def main():
                     help=f"new app runtime dir that replaces /opt/WorkBuddy (default {DEFAULT_RES_ROOT})")
     ap.add_argument("--home-prefix", default=None,
                     help=f"legacy home prefix to rewrite (default WB_LEGACY_HOME or {DEFAULT_HOME_PREFIX})")
+    ap.add_argument("--map", action="append", default=[], metavar="OLD=NEW",
+                    help="extra explicit path prefix mapping (repeatable); applied to SQLite/JSON path fields")
+    ap.add_argument("--rewrite-prompts", action="store_true",
+                    help="also rewrite legacy prefixes inside automations.prompt (default: report only)")
+    ap.add_argument("--prompt-diff", metavar="FILE",
+                    help="write old/new prompt diff when --rewrite-prompts --apply is used")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true", help="report what would change, change nothing")
     mode.add_argument("--apply", action="store_true", help="rewrite the database and JSON files")
@@ -850,7 +1046,18 @@ def main():
 
     root = os.path.abspath(args.root)
     res_root = os.path.abspath(args.res_root)
-    mapping = build_map(root, res_root)
+    extra_mappings = []
+    for item in args.map:
+        if "=" not in item:
+            print(f"ERROR: --map expects OLD=NEW: {item}", file=sys.stderr)
+            return 1
+        old, new = item.split("=", 1)
+        old, new = old.strip().rstrip("/"), new.strip().rstrip("/")
+        if not old or not new:
+            print(f"ERROR: --map has empty side: {item}", file=sys.stderr)
+            return 1
+        extra_mappings.append((old, new))
+    mapping = build_map(root, res_root, extra_mappings=extra_mappings)
     db_path = os.path.join(root, ".workbuddy", "workbuddy.db")
 
     if args.check:
@@ -869,7 +1076,8 @@ def main():
         if residue == 0 and content["ok"]:
             print(f"CHECK_OK: no legacy path residue in structured fields; "
                   f"content_check=ok (runs_json={content['runs_json_rows']} rows, "
-                  f"cwds={content['cwds_rows']} rows)")
+                  f"cwds={content['cwds_rows']} rows, extra_json={content['json_extra_rows']} rows; "
+                  f"prompt_hits={db_res.get('prompt_hits', 0)} reported-only)")
             return 0
         print(f"CHECK_RESIDUE: db_rows={db_res.get('rows_changed', 0)} "
               f"json_hits={js_res['hits']} registry_hits={reg_res['hits']} "
@@ -891,7 +1099,10 @@ def main():
             print(p)
         return 0
 
-    db_res = rewrite_db(db_path, mapping, apply=args.apply)
+    prompt_diff = args.prompt_diff if (args.apply and args.rewrite_prompts) else None
+    db_res = rewrite_db(db_path, mapping, apply=args.apply,
+                        rewrite_prompts=args.rewrite_prompts,
+                        prompt_diff=prompt_diff)
     if db_res.get("error"):
         print("ERROR:", db_res["error"], file=sys.stderr)
         return 1
@@ -903,6 +1114,9 @@ def main():
         print(f"{action}: root={root} res_root={res_root}")
         print(f"  db: {db_res.get('rows_changed', 0)} rows changed; by column: "
               f"{json.dumps(db_res['changes'], ensure_ascii=False)}")
+        print(f"  prompts: {db_res.get('prompt_hits', 0)} rows contain legacy prefixes; "
+              f"changed={db_res.get('prompt_changed', 0)} "
+              f"({'--rewrite-prompts' if args.rewrite_prompts else 'report only'})")
         if args.apply:
             print(f"  db verified: rows={db_res.get('verified_rows', 0)} "
                   f"runs_json={db_res.get('verified_runs_json', 0)} "
@@ -910,6 +1124,8 @@ def main():
         for s in db_res.get("samples", []):
             print(f"    sample: {s}")
         print(f"  json: {len(js_res['files'])} files, {js_res['hits']} values changed")
+        if js_res.get("unhandled"):
+            print(f"  json unhandled/unknown-field residue: {len(js_res['unhandled'])} files")
         for p, c in js_res["files"][:200]:
             print(f"    {p} ({c})")
         if len(js_res["files"]) > 200:

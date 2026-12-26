@@ -23,6 +23,9 @@ set -u
 
 APP_NAME="workbuddy"
 SERVICE_PORT="${TRIM_SERVICE_PORT:-28471}"
+# gateway 对外监听 SERVICE_PORT；adapter 只监听回环的内部端口（默认 +1）。
+WEB_PORT="${WB_WEB_PORT:-$((SERVICE_PORT + 1))}"
+DESKTOP_PORT="${WB_DESKTOP_PORT:-16080}"
 # MCP OAuth 回调使用的浏览器可达基址（以 /_wb 结尾）；留空则 adapter 使用自己的环回默认值。
 # fnOS 只注入 TRIM_* 变量，没有可靠的自定义环境变量注入方式，可在打包前设置该变量或改这一行。
 OAUTH_BASE="${WB_OAUTH_REDIRECT_BASE:-}"
@@ -38,9 +41,12 @@ CHROMIUM_BIN="${WB_BROWSER_BIN:-/usr/bin/chromium}"
 export TRIM_APPDEST TRIM_PKGVAR TRIM_PKGHOME TRIM_USERNAME TRIM_GROUPNAME
 
 ADAPTER_ENTRY="${TRIM_APPDEST}/adapter/server.mjs"
+GATEWAY_ENTRY="${TRIM_APPDEST}/gateway/server.mjs"
 PIDFILE_ADAPTER="${TRIM_PKGVAR}/app.pid"
+PIDFILE_GATEWAY="${TRIM_PKGVAR}/gateway.pid"
 PIDFILE_BROWSER="${TRIM_PKGVAR}/browser.pid"
 MAIN_LOG="${TRIM_PKGVAR}/info.log"
+GATEWAY_LOG="${TRIM_PKGVAR}/logs/gateway.log"
 BROWSER_LOG="${TRIM_PKGVAR}/logs/browser.log"
 TOKEN_PATH="${TRIM_PKGVAR}/etc/token"
 # 凭据静态加密的引导材料（旧桌面资料中的 atRestSecretKey 与开发者公钥），不随 fpk 分发；
@@ -49,9 +55,62 @@ AT_REST_LOGGER_PATH="${WB_AT_REST_LOGGER:-${TRIM_PKGVAR}/etc/at-rest-logger.json
 BROWSER_PROFILE_DIR="${TRIM_PKGVAR}/browser-profile"
 DB_PATH="${TRIM_PKGVAR}/.workbuddy/workbuddy.db"
 
+# 双模式状态文件（M1）
+RUN_DIR="${TRIM_PKGVAR}/run"
+MODE_FILE="${TRIM_PKGVAR}/etc/mode"
+MODE_PREV_FILE="${TRIM_PKGVAR}/etc/mode.prev"
+MODE_STATE_FILE="${RUN_DIR}/mode-state.json"
+MODE_LOCK_FILE="${RUN_DIR}/mode.lock"
+MODE_GENERATION_FILE="${RUN_DIR}/mode-generation"
+MODE_ERROR_LOG="${TRIM_PKGVAR}/logs/mode-error.log"
+DESKTOP_TARGET_DIR="${TRIM_PKGVAR}/desktop-target"
+DESKTOP_TREE_DIR="${DESKTOP_TARGET_DIR}/desktop"
+DESKTOP_DISPLAY="${WB_DESKTOP_DISPLAY:-:30}"
+DESKTOP_GEOMETRY="${WB_DESKTOP_GEOMETRY:-1440x900}"
+DESKTOP_LANG="${WB_DESKTOP_LANG:-zh_CN.UTF-8}"
+
+# 解析路径（跟随软链）
+resolve_real_path() {
+    readlink -f "$1" 2>/dev/null || printf '%s' "$1"
+}
+
+# 把字面串转成 ERE 字面匹配（路径里的 . + ( ) 等在 ERE 中是元字符）
+ere_escape() {
+    local s="$1" out="" ch i
+    for ((i = 0; i < ${#s}; i++)); do
+        ch="${s:i:1}"
+        case "$ch" in
+            '\'|'.'|'['|']'|'^'|'$'|'*'|'+'|'?'|'('|')'|'{'|'}'|'|') out+="\\$ch" ;;
+            *) out+="$ch" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
 # 进程匹配正则（ERE）：覆盖 adapter/daemon 以及它们派生的 editor_sdk / sandbox 助手。
-# 用相对应用目录的路径匹配，兼容 TRIM_APPDEST 为 /var/apps 软链、真实进程使用 /vol* 路径的情况。
-APP_PROC_PATTERN="${APP_NAME}/((target/)?adapter/(server[.]mjs|daemon-entry[.]cjs)|(target/)?runtime/.*/(editor_sdk|sandbox-center|sandbox-cli))"
+# 锚定到本包的实际安装路径（TRIM_APPDEST 及其软链解析后的真实路径），兼容 /var/apps 软链、
+# 真实进程走 /vol* 路径以及 PoC/测试用的任意临时安装目录；不能只靠目录名 workbuddy 兜底，
+# 否则装在 /tmp 或改名后的路径会把自己的进程判成陌生进程。
+build_app_proc_pattern() {
+    local app real_app runtime_real adapter_real gateway_real
+    local p_adapter p_gateway p_adapter_real p_gateway_real p_runtime p_runtime_real
+    app="$(ere_escape "$TRIM_APPDEST")"
+    real_app="$(ere_escape "$(resolve_real_path "$TRIM_APPDEST")")"
+    runtime_real="$(ere_escape "$(resolve_real_path "${TRIM_APPDEST}/runtime")")"
+    adapter_real="$(ere_escape "$(dirname "$(resolve_real_path "$ADAPTER_ENTRY")")")"
+    gateway_real="$(ere_escape "$(dirname "$(resolve_real_path "$GATEWAY_ENTRY")")")"
+    p_adapter="${app}/adapter/(server[.]mjs|daemon-entry[.]cjs)"
+    p_gateway="${app}/gateway/server[.]mjs"
+    p_adapter_real="${real_app}/adapter/(server[.]mjs|daemon-entry[.]cjs)"
+    p_gateway_real="${real_app}/gateway/server[.]mjs"
+    p_runtime="${app}/runtime/.*/(editor_sdk|sandbox-center|sandbox-cli)"
+    p_runtime_real="${runtime_real}/.*/(editor_sdk|sandbox-center|sandbox-cli)"
+    printf '(%s|%s|%s|%s|%s|%s|%s/(server[.]mjs|daemon-entry[.]cjs)|%s/server[.]mjs)' \
+        "$p_adapter" "$p_gateway" "$p_adapter_real" "$p_gateway_real" \
+        "$p_runtime" "$p_runtime_real" "$adapter_real" "$gateway_real"
+}
+
+APP_PROC_PATTERN="${APP_PROC_PATTERN:-$(build_app_proc_pattern)}"
 
 # ============================================================================
 # 2. 日志
@@ -74,11 +133,13 @@ fail_line() {
 # ============================================================================
 
 proc_cmdline() {
-    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
+    { tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null || true
 }
 
 proc_is_zombie() {
-    [ "$(cut -d' ' -f3 "/proc/$1/stat" 2>/dev/null)" = "Z" ]
+    local stat
+    stat="$( { cut -d' ' -f3 "/proc/$1/stat"; } 2>/dev/null || true )"
+    [ "$stat" = "Z" ]
 }
 
 # 进程存活且 cmdline 匹配 APP_PROC_PATTERN（ERE，与 pgrep -f 语义一致）
@@ -192,6 +253,54 @@ port_holder() {
     printf 'foreign'
 }
 
+gateway_pid() {
+    pid_from_file "$PIDFILE_GATEWAY"
+}
+
+gateway_proc_alive() {
+    local pid="${1:-}" cmd
+    [ -n "$pid" ] && [ -d "/proc/${pid}" ] || return 1
+    proc_is_zombie "$pid" && return 1
+    cmd="$(proc_cmdline "$pid")"
+    [ -z "$cmd" ] && return 0
+    printf '%s\n' "$cmd" | grep -Eq -- 'gateway/server[.]mjs'
+}
+
+adapter_proc_alive() {
+    local pid="${1:-}" cmd
+    [ -n "$pid" ] && [ -d "/proc/${pid}" ] || return 1
+    proc_is_zombie "$pid" && return 1
+    cmd="$(proc_cmdline "$pid")"
+    [ -z "$cmd" ] && return 0
+    printf '%s\n' "$cmd" | grep -Eq -- 'adapter/server[.]mjs'
+}
+
+web_port_busy() {
+    tcp_port_busy "$WEB_PORT"
+}
+
+own_gateway_pid() {
+    local p cmd
+    for p in $(list_own_pids); do
+        cmd="$(proc_cmdline "$p")"
+        case "$cmd" in
+            *gateway/server.mjs*) printf '%s\n' "$p"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+own_adapter_pid() {
+    local p cmd
+    for p in $(list_own_pids); do
+        cmd="$(proc_cmdline "$p")"
+        case "$cmd" in
+            *adapter/server.mjs*) printf '%s\n' "$p"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
 # ============================================================================
 # 4. 访问令牌
 # ============================================================================
@@ -299,9 +408,9 @@ browser_launch() {
         "--user-data-dir=${BROWSER_PROFILE_DIR}" about:blank
     )
     if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
-        bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 &
+        bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 9>&- &
     else
-        runuser -u "${TRIM_USERNAME}" -- bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 &
+        runuser -u "${TRIM_USERNAME}" -- bash -c 'exec "$@"' _ "${argv[@]}" >> "${BROWSER_LOG}" 2>&1 9>&- &
     fi
     printf '%s\n' "$!" > "${PIDFILE_BROWSER}"
 }
@@ -424,6 +533,10 @@ preflight_check() {
         fail_line "端口 ${SERVICE_PORT} 已被其他进程占用（非本应用）。请先停止占用进程（例如：sudo fuser -k ${SERVICE_PORT}/tcp）后重试。"
         return 1
     fi
+    if tcp_port_busy "$WEB_PORT" && [ "$(port_holder "$WEB_PORT")" != "self" ]; then
+        fail_line "adapter 内部端口 ${WEB_PORT} 已被其他进程占用（非本应用）。请先停止占用进程后重试。"
+        return 1
+    fi
     # 2b) CDP 端口必须空闲或由自家无头浏览器占用
     if tcp_port_busy "$CDP_PORT" && ! browser_is_up; then
         log_line "WARNING: CDP port ${CDP_PORT} is already in use by another process (old WorkBuddy still running?). Stop the old app (9222/34302/5908) before starting the new one; otherwise monitor / workbuddy-desktop skill will not work."
@@ -432,48 +545,345 @@ preflight_check() {
 }
 
 # ============================================================================
-# 8. 生命周期：start / stop / status
+# 7.5 双模式与切换状态机（M1）
 # ============================================================================
 
-start_process() {
-    local node ws token i
+valid_mode() {
+    [ "${1:-}" = "web" ] || [ "${1:-}" = "desktop" ]
+}
 
-    # 无论走哪条分支，先确认端口归属：外部监听者必须直接报错
-    if service_port_busy && [ "$(port_holder "$SERVICE_PORT")" != "self" ]; then
-        fail_line "端口 ${SERVICE_PORT} 已被其他进程占用（非本应用）。请先停止占用进程（例如：sudo fuser -k ${SERVICE_PORT}/tcp）后重试。"
+now_iso() {
+    date -u '+%Y-%m-%dT%H:%M:%SZ'
+}
+
+json_escape() {
+    printf '%s' "${1:-}" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n\r' '  '
+}
+
+# 原子写：先写同目录临时文件再 rename，避免 gateway/状态页读到半个文件。
+atomic_write_file() {
+    local target="$1" content="$2" perm="${3:-}" tmp
+    mkdir -p "$(dirname "$target")" 2>/dev/null || true
+    tmp="${target}.tmp.$$"
+    printf '%s' "$content" > "$tmp" || { rm -f "$tmp"; return 1; }
+    if [ -n "$perm" ]; then
+        chmod "$perm" "$tmp" 2>/dev/null || true
+    fi
+    mv -f "$tmp" "$target"
+}
+
+read_mode_file_raw() {
+    local f="$1"
+    if [ -r "$f" ]; then
+        head -n 1 "$f" 2>/dev/null | tr -d '[:space:]'
+    fi
+}
+
+effective_mode() {
+    local m
+    m="$(read_mode_file_raw "$MODE_FILE")"
+    if valid_mode "$m"; then
+        printf '%s' "$m"
+    else
+        printf 'web'
+    fi
+}
+
+# 读取并修复 etc/mode：损坏时依次回退 etc/mode.prev → web，并记录日志。
+normalize_mode_file() {
+    local cur prev chosen=""
+    cur="$(read_mode_file_raw "$MODE_FILE")"
+    if valid_mode "$cur"; then
+        printf '%s' "$cur"
+        return 0
+    fi
+    prev="$(read_mode_file_raw "$MODE_PREV_FILE")"
+    if valid_mode "$prev"; then
+        chosen="$prev"
+    else
+        chosen="web"
+    fi
+    atomic_write_file "$MODE_FILE" "$chosen" 600 || true
+    if [ -n "$cur" ]; then
+        log_line "mode file invalid (${cur}); normalized to ${chosen}${prev:+ from mode.prev}"
+        mode_error "invalid mode file content; normalized to ${chosen}"
+    else
+        log_line "mode file missing; initialized to ${chosen}"
+    fi
+    chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$MODE_FILE" 2>/dev/null || true
+    printf '%s' "$chosen"
+}
+
+mode_generation_next() {
+    local g=0
+    if [ -r "$MODE_GENERATION_FILE" ]; then
+        g="$(tr -dc '0-9' < "$MODE_GENERATION_FILE" 2>/dev/null || true)"
+    fi
+    g="${g:-0}"
+    g=$((g + 1))
+    printf '%s' "$g" > "$MODE_GENERATION_FILE" 2>/dev/null || true
+    printf '%s' "$g"
+}
+
+write_mode_state() {
+    local phase="$1" mode="$2" reason="${3:-}" gen pid ts
+    gen="$(mode_generation_next)"
+    pid=""
+    case "$mode" in
+        web)     pid="$(pid_from_file "$PIDFILE_ADAPTER" 2>/dev/null || true)" ;;
+        desktop) pid="$(pid_from_file "${RUN_DIR}/desktop.pid" 2>/dev/null || true)" ;;
+    esac
+    ts="$(now_iso)"
+    atomic_write_file "$MODE_STATE_FILE" \
+        "$(printf '{"phase":"%s","mode":"%s","pid":"%s","generation":%s,"reason":"%s","updatedAt":"%s"}\n' \
+            "$(json_escape "$phase")" "$(json_escape "$mode")" "$(json_escape "$pid")" \
+            "$gen" "$(json_escape "$reason")" "$ts")" 600 || true
+    chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$MODE_STATE_FILE" 2>/dev/null || true
+}
+
+mode_error() {
+    local msg="$1"
+    mkdir -p "$(dirname "$MODE_ERROR_LOG")" 2>/dev/null || true
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" >> "$MODE_ERROR_LOG" 2>/dev/null || true
+    log_line "mode error: ${msg}"
+}
+
+# 模式切换/升级互斥：拿不到锁立即报错，不排队。
+acquire_lock() {
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    if ! command -v flock >/dev/null 2>&1; then
+        echo "ERROR: flock not found; cannot serialize mode operations" >&2
         return 1
     fi
+    exec 9>"$MODE_LOCK_FILE" || return 1
+    if ! flock -n 9; then
+        echo "ERROR: another mode/apply operation is already in progress (lock ${MODE_LOCK_FILE})" >&2
+        return 1
+    fi
+    return 0
+}
 
-    if status >/dev/null 2>&1; then
-        # adapter 已在运行，确保无头浏览器也起来
-        if ! browser_is_up; then
-            if ! browser_start; then
-                log_line "WARNING: adapter is running but headless browser failed to start (CDP ${CDP_PORT} unavailable); monitor / workbuddy-desktop skill will not work until 'cmd/main browser-start' succeeds"
+mode_backend_healthy() {
+    case "${1:-}" in
+        web)     web_backend_healthy ;;
+        desktop) desktop_backend_healthy ;;
+        *)       return 1 ;;
+    esac
+}
+
+gateway_running() {
+    local gpid
+    gpid="$(gateway_pid)"
+    if ! gateway_proc_alive "$gpid"; then
+        gpid="$(own_gateway_pid 2>/dev/null || true)"
+    fi
+    [ -n "$gpid" ] && gateway_proc_alive "$gpid" || return 1
+    printf '%s\n' "$gpid" > "$PIDFILE_GATEWAY" 2>/dev/null || true
+    service_port_busy && [ "$(port_holder "$SERVICE_PORT")" = "self" ]
+}
+
+# gateway 常驻：切换模式时保持运行，只通过 mode-file / state-file 感知状态。
+gateway_start() {
+    local node="$1" ws="$2" i
+    if gateway_running; then
+        return 0
+    fi
+    if service_port_busy && [ "$(port_holder "$SERVICE_PORT")" != "self" ]; then
+        log_line "gateway start: port ${SERVICE_PORT} held by a foreign process"
+        return 1
+    fi
+    local -a gateway_args=(
+        "$node" "$GATEWAY_ENTRY"
+        --port "$SERVICE_PORT" --bind 0.0.0.0 --mode web
+        --mode-file "$MODE_FILE"
+        --state-file "$MODE_STATE_FILE"
+        --token-file "$TOKEN_PATH"
+        --web-target "127.0.0.1:${WEB_PORT}"
+        --desktop-target "127.0.0.1:${DESKTOP_PORT}"
+        --log-file "$GATEWAY_LOG"
+    )
+    mkdir -p "$(dirname "$GATEWAY_LOG")" 2>/dev/null || true
+    if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
+        bash -c 'cd "$1" && shift && exec "$@"' _ "$ws" "${gateway_args[@]}" >> "$GATEWAY_LOG" 2>&1 9>&- &
+    else
+        runuser -u "${TRIM_USERNAME}" -- bash -c 'cd "$1" && shift && exec "$@"' _ "$ws" "${gateway_args[@]}" >> "$GATEWAY_LOG" 2>&1 9>&- &
+    fi
+    printf '%s\n' "$!" > "$PIDFILE_GATEWAY"
+    i=0
+    while [ "$i" -lt 30 ]; do
+        sleep 1
+        if service_port_busy; then
+            if [ "$(port_holder "$SERVICE_PORT")" != "self" ]; then
+                log_line "gateway port ${SERVICE_PORT} is held by a foreign process"
+                return 1
             fi
+            log_line "gateway started, port ${SERVICE_PORT} listening"
+            return 0
+        fi
+        if ! gateway_proc_alive "$(pid_from_file "$PIDFILE_GATEWAY")"; then
+            log_line "gateway exited before listening on port ${SERVICE_PORT} (see ${GATEWAY_LOG})"
+            return 1
+        fi
+        i=$((i + 1))
+    done
+    log_line "gateway not listening on port ${SERVICE_PORT}"
+    return 1
+}
+
+# daemon 派生的子进程清理（排除 gateway：切换期间 gateway 必须保持运行）。
+orphan_pids_excluding_gateway() {
+    local p cmd
+    app_orphan_pids | while read -r p; do
+        [ -n "$p" ] || continue
+        cmd="$(proc_cmdline "$p")"
+        case "$cmd" in
+            *gateway/server.mjs*) continue ;;
+        esac
+        printf '%s\n' "$p"
+    done
+}
+
+web_backend_healthy() {
+    local apid
+    apid="$(pid_from_file "$PIDFILE_ADAPTER")"
+    if ! adapter_proc_alive "$apid"; then
+        apid="$(own_adapter_pid 2>/dev/null || true)"
+        [ -n "$apid" ] && printf '%s\n' "$apid" > "$PIDFILE_ADAPTER" 2>/dev/null || true
+    fi
+    [ -n "$apid" ] && adapter_proc_alive "$apid" || return 1
+    tcp_port_busy "$WEB_PORT" || return 1
+    [ "$(port_holder "$WEB_PORT")" = "self" ] || return 1
+    return 0
+}
+
+# 单个 HOME 软链对齐：目标是真实目录时合并缺失项（canonical 优先），随后替换为软链。
+align_home_link() {
+    local link="$1" target="$2" label="$3"
+    if [ -L "$link" ]; then
+        if [ "$(resolve_real_path "$link")" = "$(resolve_real_path "$target")" ]; then
+            return 0
+        fi
+        if [ -d "$link" ] && [ -n "$(ls -A "$link" 2>/dev/null || true)" ]; then
+            log_line "refusing: ${label} symlink points to a different non-empty directory: $(readlink "$link")"
+            return 1
+        fi
+        rm -f "$link"
+    elif [ -d "$link" ]; then
+        if [ -n "$(ls -A "$link" 2>/dev/null || true)" ]; then
+            # 仅补齐 canonical 中不存在的内容；冲突项以 canonical 为准，避免出现第二份 profile
+            cp -an "$link"/. "$target"/ >/dev/null 2>&1 || true
+            log_line "reconciled ${label}: merged legacy real directory into ${target}, then replaced with symlink"
+        fi
+        rm -rf "$link" || return 1
+    elif [ -e "$link" ]; then
+        log_line "refusing: ${label} exists and is not a directory/symlink"
+        return 1
+    fi
+    ln -sfn "$target" "$link"
+}
+
+# Web 与桌面共用同一份 HOME 配置/工作区：.workbuddy -> PKGVAR/.workbuddy，WorkBuddy -> workspace/WorkBuddy
+align_home_links() {
+    local ws="${1:-}" home_dir
+    home_dir="${TRIM_PKGVAR}/home"
+    mkdir -p "$home_dir" "${TRIM_PKGVAR}/.workbuddy" 2>/dev/null || true
+    align_home_link "${home_dir}/.workbuddy" "${TRIM_PKGVAR}/.workbuddy" "home/.workbuddy" || return 1
+    if [ -n "$ws" ]; then
+        mkdir -p "${ws}/WorkBuddy" 2>/dev/null || true
+        align_home_link "${home_dir}/WorkBuddy" "${ws}/WorkBuddy" "home/WorkBuddy" || return 1
+    fi
+    return 0
+}
+
+stop_web_backend() {
+    local pid i p pids cmd orphans left
+    browser_stop >/dev/null 2>&1 || true
+
+    pid="$(pid_from_file "$PIDFILE_ADAPTER")"
+    if [ -n "$pid" ] && proc_alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        i=0
+        while proc_alive "$pid" && [ "$i" -lt 12 ]; do sleep 1; i=$((i + 1)); done
+        if proc_alive "$pid"; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+
+    # 本实例的 adapter/daemon 等进程（不碰 gateway）
+    pids=""
+    for p in $(list_own_pids); do
+        cmd="$(proc_cmdline "$p")"
+        case "$cmd" in
+            *gateway/server.mjs*) continue ;;
+        esac
+        [ "$p" = "$$" ] && continue
+        [ "$p" = "$PPID" ] && continue
+        pids="$pids $p"
+    done
+    if [ -n "${pids// /}" ]; then
+        # shellcheck disable=SC2086
+        kill -TERM $pids 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 8 ]; do
+            local alive=""
+            for p in $pids; do
+                if [ -d "/proc/$p" ] && ! proc_is_zombie "$p"; then alive="$alive $p"; fi
+            done
+            [ -z "${alive// /}" ] && break
+            sleep 1
+            i=$((i + 1))
+        done
+        for p in $pids; do
+            if [ -d "/proc/$p" ] && ! proc_is_zombie "$p"; then
+                kill -KILL "$p" 2>/dev/null || true
+            fi
+        done
+    fi
+    rm -f "$PIDFILE_ADAPTER"
+
+    orphans="$(orphan_pids_excluding_gateway)"
+    if [ -n "$orphans" ]; then
+        # shellcheck disable=SC2086
+        kill -TERM $orphans 2>/dev/null || true
+        i=0
+        while [ -n "$(orphan_pids_excluding_gateway)" ] && [ "$i" -lt 6 ]; do sleep 1; i=$((i + 1)); done
+        left="$(orphan_pids_excluding_gateway)"
+        if [ -n "$left" ]; then
+            # shellcheck disable=SC2086
+            kill -KILL $left 2>/dev/null || true
+        fi
+    fi
+
+    i=0
+    while { tcp_port_busy "$WEB_PORT" || tcp_port_busy "$CDP_PORT"; } && [ "$i" -lt 8 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if tcp_port_busy "$WEB_PORT"; then
+        log_line "stop web backend: port ${WEB_PORT} still busy ($(port_holder "$WEB_PORT"))"
+        return 1
+    fi
+    if tcp_port_busy "$CDP_PORT"; then
+        log_line "stop web backend: CDP port ${CDP_PORT} still busy ($(port_holder "$CDP_PORT"))"
+        return 1
+    fi
+    return 0
+}
+
+start_web_backend() {
+    local node="$1" ws="$2" token="$3" i
+    if web_backend_healthy; then
+        if ! browser_is_up; then
+            browser_start >/dev/null 2>&1 || true
         fi
         return 0
     fi
-
-    if ! node="$(locate_node)"; then
-        fail_line "未找到 Node.js v22 运行时。请先在飞牛应用中心安装 Node.js v22（本应用依赖 nodejs_v22）。"
+    if tcp_port_busy "$WEB_PORT" && [ "$(port_holder "$WEB_PORT")" != "self" ]; then
+        log_line "start web backend: port ${WEB_PORT} held by a foreign process"
         return 1
     fi
-    if [ ! -f "$ADAPTER_ENTRY" ]; then
-        fail_line "应用文件缺失：${ADAPTER_ENTRY}"
-        return 1
-    fi
-    preflight_check || return 1
-
-    ws="$(workspace_dir)"
-    mkdir -p "$ws" "${TRIM_PKGVAR}/etc" "${TRIM_PKGVAR}/log" "${TRIM_PKGVAR}/logs" \
-             "${TRIM_PKGVAR}/home" "${TRIM_PKGVAR}/data" "${BROWSER_PROFILE_DIR}" 2>/dev/null || true
-    chmod 700 "${BROWSER_PROFILE_DIR}" 2>/dev/null || true
-    token_ensure
-    token="$(cat "$TOKEN_PATH" 2>/dev/null)"
-
-    fix_ownership
-
-    log_line "Starting WorkBuddy 5.11.8: node=${node} adapter=${ADAPTER_ENTRY} workspace=${ws} port=${SERVICE_PORT} cdp=${CDP_PORT} oauth_base=${OAUTH_BASE}"
+    stop_web_backend >/dev/null 2>&1 || true
+    align_home_links "$ws" || return 1
 
     local -a adapter_env=(
         "HOME=${TRIM_PKGVAR}/home"
@@ -484,60 +894,798 @@ start_process() {
         "WB_WORKSPACE=${ws}"
         "WB_AT_REST_LOGGER=${AT_REST_LOGGER_PATH}"
         "WB_OAUTH_REDIRECT_BASE=${OAUTH_BASE}"
-        "WB_PORT=${SERVICE_PORT}"
+        "WB_HOST=127.0.0.1"
+        "WB_PORT=${WEB_PORT}"
         "WB_TOKEN=${token}"
         "PATH=$(dirname "$node"):/usr/local/bin:/usr/bin:/bin"
     )
     local -a adapter_argv=( "$node" "$ADAPTER_ENTRY" )
     if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
-        bash -c 'cd "$1" && shift && exec env "$@"' _ "$ws" "${adapter_env[@]}" "${adapter_argv[@]}" >> "${MAIN_LOG}" 2>&1 &
+        bash -c 'cd "$1" && shift && exec env "$@"' _ "$ws" "${adapter_env[@]}" "${adapter_argv[@]}" >> "${MAIN_LOG}" 2>&1 9>&- &
     else
-        runuser -u "${TRIM_USERNAME}" -- bash -c 'cd "$1" && shift && exec env "$@"' _ "$ws" "${adapter_env[@]}" "${adapter_argv[@]}" >> "${MAIN_LOG}" 2>&1 &
+        runuser -u "${TRIM_USERNAME}" -- bash -c 'cd "$1" && shift && exec env "$@"' _ "$ws" "${adapter_env[@]}" "${adapter_argv[@]}" >> "${MAIN_LOG}" 2>&1 9>&- &
     fi
     printf '%s\n' "$!" > "${PIDFILE_ADAPTER}"
 
     i=0
     while [ "$i" -lt 55 ]; do
-        if service_port_busy; then
-            log_line "started, port ${SERVICE_PORT} listening"
-            if ! browser_start; then
-                log_line "WARNING: adapter started but headless browser failed (CDP ${CDP_PORT} unavailable, see above); monitor / workbuddy-desktop skill will not work until 'cmd/main browser-start' succeeds"
-            fi
-            return 0
+        sleep 1
+        if tcp_port_busy "$WEB_PORT"; then
+            break
         fi
         if ! proc_alive "$(pid_from_file "$PIDFILE_ADAPTER")"; then
-            log_line "process exited before listening"
+            log_line "adapter exited before listening on 127.0.0.1:${WEB_PORT}"
+            stop_web_backend >/dev/null 2>&1 || true
             return 1
+        fi
+        i=$((i + 1))
+    done
+    if ! tcp_port_busy "$WEB_PORT"; then
+        log_line "adapter not listening on 127.0.0.1:${WEB_PORT}; aborting start"
+        stop_web_backend >/dev/null 2>&1 || true
+        return 1
+    fi
+    log_line "adapter started on 127.0.0.1:${WEB_PORT}"
+    if ! browser_start; then
+        log_line "WARNING: adapter started but headless browser failed (CDP ${CDP_PORT} unavailable); monitor / workbuddy-desktop skill will not work until 'cmd/main browser-start' succeeds"
+    fi
+    return 0
+}
+
+# --- 桌面后端（按 M0 已验证的 PoC 固化）---
+
+desktop_electron_root() {
+    local cand
+    for cand in "${WB_DESKTOP_ELECTRON_ROOT:-}" "${TRIM_APPDEST}/electron" "/opt/WorkBuddy"; do
+        [ -n "$cand" ] || continue
+        if [ -x "$cand/workbuddy" ] && [ -d "$cand/resources" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+desktop_kasm_root() {
+    local cand
+    for cand in "${WB_KASM_ROOT:-}" "${TRIM_APPDEST}/vendor/kasmvnc" "/tmp/kasm152-extract" "/"; do
+        [ -n "$cand" ] || continue
+        if [ "$cand" = "/" ]; then
+            if [ -x /usr/bin/Xkasmvnc ]; then printf '/'; return 0; fi
+        elif [ -x "$cand/usr/bin/Xkasmvnc" ] || [ -x "$cand/bin/Xkasmvnc" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+kasm_paths_from_root() {
+    local kroot="$1"
+    KASM_BIN_PATH=""
+    KASM_WWW_PATH=""
+    if [ "$kroot" = "/" ]; then
+        KASM_BIN_PATH="/usr/bin/Xkasmvnc"
+        KASM_WWW_PATH="/usr/share/kasmvnc/www"
+    elif [ -x "${kroot}/usr/bin/Xkasmvnc" ]; then
+        KASM_BIN_PATH="${kroot}/usr/bin/Xkasmvnc"
+        KASM_WWW_PATH="${kroot}/usr/share/kasmvnc/www"
+    elif [ -x "${kroot}/bin/Xkasmvnc" ]; then
+        KASM_BIN_PATH="${kroot}/bin/Xkasmvnc"
+        KASM_WWW_PATH="${kroot}/share/kasmvnc/www"
+    else
+        return 1
+    fi
+    [ -x "$KASM_BIN_PATH" ] && [ -d "$KASM_WWW_PATH" ]
+}
+
+desktop_tnum() {
+    printf '%s' "${DESKTOP_DISPLAY#:}"
+}
+
+desktop_pid_alive() {
+    local pid="${1:-}" cmd
+    [ -n "$pid" ] && [ -d "/proc/${pid}" ] || return 1
+    proc_is_zombie "$pid" && return 1
+    cmd="$(proc_cmdline "$pid")"
+    [ -z "$cmd" ] && return 0
+    case "$cmd" in
+        *"${DESKTOP_TREE_DIR}/workbuddy"*) return 0 ;;
+    esac
+    return 1
+}
+
+desktop_backend_healthy() {
+    local pid tnum
+    pid="$(pid_from_file "${RUN_DIR}/desktop.pid")"
+    desktop_pid_alive "$pid" || return 1
+    tcp_port_busy "$DESKTOP_PORT" || return 1
+    tcp_port_busy "$CDP_PORT" || return 1
+    tnum="$(desktop_tnum)"
+    if [ ! -e "/tmp/.X${tnum}-lock" ] && [ ! -e "/tmp/.X11-unix/X${tnum}" ]; then
+        return 1
+    fi
+    curl -fsS --max-time 1 "http://127.0.0.1:${CDP_PORT}/json/list" 2>/dev/null | grep -q '"type": "page"' || return 1
+    curl -fsS --max-time 1 "http://127.0.0.1:${DESKTOP_PORT}/" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+desktop_preflight() {
+    local eroot kroot tnum
+    if [ ! -s "$DB_PATH" ] && [ "${WB_ALLOW_EMPTY_DB:-0}" != "1" ]; then
+        log_line "desktop preflight: database missing ${DB_PATH}"
+        return 1
+    fi
+    eroot="$(desktop_electron_root)" || { log_line "desktop preflight: Electron tree missing (set WB_DESKTOP_ELECTRON_ROOT or install under ${TRIM_APPDEST}/electron)"; return 1; }
+    kroot="$(desktop_kasm_root)" || { log_line "desktop preflight: KasmVNC 1.5.2 tree missing (set WB_KASM_ROOT or install under ${TRIM_APPDEST}/vendor/kasmvnc)"; return 1; }
+    kasm_paths_from_root "$kroot" || { log_line "desktop preflight: invalid KasmVNC tree ${kroot}"; return 1; }
+    if ! command -v xkbcomp >/dev/null 2>&1 || [ ! -d /usr/share/X11/xkb ]; then
+        log_line "desktop preflight: xkbcomp or /usr/share/X11/xkb missing"
+        return 1
+    fi
+    if ! command -v openbox >/dev/null 2>&1; then
+        log_line "desktop preflight: WARNING openbox not installed; desktop will run without window manager"
+    fi
+    if ! command -v fcitx5 >/dev/null 2>&1; then
+        log_line "desktop preflight: WARNING fcitx5 not installed; Chinese input unavailable"
+    fi
+    if [ ! -d "$(resolve_real_path "${TRIM_APPDEST}/runtime")" ]; then
+        log_line "desktop preflight: runtime missing ${TRIM_APPDEST}/runtime"
+        return 1
+    fi
+    tnum="$(desktop_tnum)"
+    if [ -e "/tmp/.X${tnum}-lock" ] || [ -e "/tmp/.X11-unix/X${tnum}" ]; then
+        if ! desktop_backend_healthy; then
+            log_line "desktop preflight: display ${DESKTOP_DISPLAY} lock/socket already exists"
+            return 1
+        fi
+    fi
+    if tcp_port_busy "$DESKTOP_PORT" && [ "$(port_holder "$DESKTOP_PORT")" != "self" ]; then
+        log_line "desktop preflight: port ${DESKTOP_PORT} held by a foreign process"
+        return 1
+    fi
+    if tcp_port_busy "$CDP_PORT" && ! browser_is_up && [ "$(port_holder "$CDP_PORT")" != "self" ]; then
+        if ! desktop_backend_healthy; then
+            log_line "desktop preflight: CDP port ${CDP_PORT} held by a foreign process"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+launch_desktop_script() {
+    local script="$1" log="$2"
+    mkdir -p "$(dirname "$log")" 2>/dev/null || true
+    if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
+        nohup bash "$script" >> "$log" 2>&1 </dev/null 9>&- &
+    else
+        nohup runuser -u "${TRIM_USERNAME}" -- bash "$script" >> "$log" 2>&1 </dev/null 9>&- &
+    fi
+}
+
+start_desktop_backend() {
+    local node="$1" ws="$2"
+    local eroot kroot kasm_libdir kasm_ld_path rsrc home_dir tnum i wait_secs
+    local dbus_addr="" dbus_lines=() dbus_line
+    tnum="$(desktop_tnum)"
+    eroot="$(desktop_electron_root)" || { log_line "desktop start: Electron tree missing"; return 1; }
+    kroot="$(desktop_kasm_root)" || { log_line "desktop start: KasmVNC tree missing"; return 1; }
+    kasm_paths_from_root "$kroot" || { log_line "desktop start: invalid KasmVNC tree ${kroot}"; return 1; }
+    rsrc="$(resolve_real_path "${TRIM_APPDEST}/runtime")"
+    home_dir="${TRIM_PKGVAR}/home"
+
+    if tcp_port_busy "$DESKTOP_PORT" && [ "$(port_holder "$DESKTOP_PORT")" != "self" ]; then
+        log_line "desktop start: port ${DESKTOP_PORT} held by a foreign process"
+        return 1
+    fi
+    if tcp_port_busy "$CDP_PORT" && ! browser_is_up && [ "$(port_holder "$CDP_PORT")" != "self" ]; then
+        log_line "desktop start: CDP port ${CDP_PORT} held by a foreign process"
+        return 1
+    fi
+    if [ -e "/tmp/.X${tnum}-lock" ] || [ -e "/tmp/.X11-unix/X${tnum}" ]; then
+        log_line "desktop start: display ${DESKTOP_DISPLAY} already in use"
+        return 1
+    fi
+
+    mkdir -p "$home_dir" "$home_dir/.config" "$home_dir/.cache" "$home_dir/.local/share" \
+             "$home_dir/.local/state" "$ws/WorkBuddy" "${TRIM_PKGVAR}/.workbuddy/app" \
+             "${TRIM_PKGVAR}/logs" "$RUN_DIR" "${RUN_DIR}/xdg" "${TRIM_PKGVAR}/bin" 2>/dev/null || true
+    chmod 700 "${RUN_DIR}/xdg" 2>/dev/null || true
+
+    # HOME 离屏软链对齐：Web 与桌面共用同一份配置/工作区，绝不制造第二份 profile
+    align_home_links "$ws" || return 1
+
+    # 桌面运行树：只复制 Electron 主二进制，其余软链；resources/app 与 app.asar.unpacked 双软链必须同时存在
+    rm -rf "$DESKTOP_TARGET_DIR"
+    mkdir -p "${DESKTOP_TREE_DIR}/resources" || return 1
+    ln -sfn "$rsrc" "${DESKTOP_TARGET_DIR}/runtime"
+    cp -p "${eroot}/workbuddy" "${DESKTOP_TREE_DIR}/workbuddy" || return 1
+    chmod 755 "${DESKTOP_TREE_DIR}/workbuddy" 2>/dev/null || true
+    local entry base
+    for entry in "${eroot}"/*; do
+        [ -e "$entry" ] || continue
+        base="$(basename "$entry")"
+        case "$base" in resources|workbuddy) continue ;; esac
+        ln -sfn "$entry" "${DESKTOP_TREE_DIR}/${base}"
+    done
+    for entry in "${eroot}/resources"/*; do
+        [ -e "$entry" ] || continue
+        base="$(basename "$entry")"
+        case "$base" in app.asar|app.asar.unpacked) continue ;; esac
+        ln -sfn "$entry" "${DESKTOP_TREE_DIR}/resources/${base}"
+    done
+    ln -sfn "../../runtime" "${DESKTOP_TREE_DIR}/resources/app"
+    ln -sfn "../../runtime/app.asar.unpacked" "${DESKTOP_TREE_DIR}/resources/app.asar.unpacked"
+
+    if [ "$kroot" = "/" ]; then
+        kasm_libdir="/usr/lib/x86_64-linux-gnu"
+        [ -d "/usr/lib/aarch64-linux-gnu" ] && kasm_libdir="/usr/lib/aarch64-linux-gnu"
+    else
+        kasm_libdir="${kroot}/usr/lib/x86_64-linux-gnu"
+        [ -d "${kroot}/usr/lib/aarch64-linux-gnu" ] && kasm_libdir="${kroot}/usr/lib/aarch64-linux-gnu"
+    fi
+    kasm_ld_path="$kasm_libdir"
+    if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+        kasm_ld_path="${kasm_ld_path}:${LD_LIBRARY_PATH}"
+    fi
+
+    # DBus 会话总线
+    if command -v dbus-daemon >/dev/null 2>&1; then
+        mapfile -t dbus_lines < <(dbus-daemon --session --fork --print-address=1 --print-pid=1 2>/dev/null 9>&-)
+        if [ "${#dbus_lines[@]}" -ge 2 ]; then
+            dbus_addr="${dbus_lines[0]}"
+            printf '%s\n' "${dbus_lines[1]}" > "${RUN_DIR}/dbus.pid"
+        fi
+    else
+        log_line "desktop start: WARNING dbus-daemon not found; Electron may lack a session bus"
+    fi
+
+    # 启动器脚本（全部以包用户运行；脚本自己记录 exec 后的 PID）
+    local bin_dir="${TRIM_PKGVAR}/bin"
+    local xdg_runtime="${RUN_DIR}/xdg"
+    cat > "${bin_dir}/launch-xkasmvnc.sh" <<EOF
+#!/bin/bash
+echo \$\$ > "${RUN_DIR}/xkasmvnc.pid"
+export HOME="${home_dir}"
+export LD_LIBRARY_PATH="${kasm_ld_path:-}"
+exec "${KASM_BIN_PATH}" "${DESKTOP_DISPLAY}" \\
+  -geometry "${DESKTOP_GEOMETRY}" -depth 24 \\
+  -interface 127.0.0.1 -publicIP 127.0.0.1 -udpPort 0 \\
+  -rfbport $((DESKTOP_PORT + 1)) -websocketPort "${DESKTOP_PORT}" \\
+  -httpd "${KASM_WWW_PATH}" -xkbdir /usr/share/X11/xkb \\
+  -SecurityTypes None -DisableBasicAuth
+EOF
+    cat > "${bin_dir}/launch-openbox.sh" <<EOF
+#!/bin/bash
+echo \$\$ > "${RUN_DIR}/openbox.pid"
+export HOME="${home_dir}" DISPLAY="${DESKTOP_DISPLAY}" XDG_CONFIG_HOME="${home_dir}/.config"
+exec openbox --sm-disable
+EOF
+    cat > "${bin_dir}/launch-fcitx5.sh" <<EOF
+#!/bin/bash
+echo \$\$ > "${RUN_DIR}/fcitx5.pid"
+export HOME="${home_dir}" DISPLAY="${DESKTOP_DISPLAY}"
+export DBUS_SESSION_BUS_ADDRESS="${dbus_addr}"
+export XDG_CONFIG_HOME="${home_dir}/.config" XDG_CACHE_HOME="${home_dir}/.cache"
+export XDG_DATA_HOME="${home_dir}/.local/share" XDG_RUNTIME_DIR="${xdg_runtime}"
+export LANG="${DESKTOP_LANG}" LC_ALL="${DESKTOP_LANG}"
+export GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx SDL_IM_MODULE=fcitx XMODIFIERS="@im=fcitx"
+exec fcitx5 --verbose '*=4'
+EOF
+    cat > "${bin_dir}/launch-electron.sh" <<EOF
+#!/bin/bash
+echo \$\$ > "${RUN_DIR}/desktop.pid"
+export HOME="${home_dir}" DISPLAY="${DESKTOP_DISPLAY}"
+export XDG_CONFIG_HOME="${home_dir}/.config" XDG_CACHE_HOME="${home_dir}/.cache"
+export XDG_DATA_HOME="${home_dir}/.local/share" XDG_STATE_HOME="${home_dir}/.local/state"
+export XDG_RUNTIME_DIR="${xdg_runtime}" DBUS_SESSION_BUS_ADDRESS="${dbus_addr}"
+export LANG="${DESKTOP_LANG}" LC_ALL="${DESKTOP_LANG}"
+export GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx SDL_IM_MODULE=fcitx XMODIFIERS="@im=fcitx"
+export WORKBUDDY_CONFIG_DIR="${TRIM_PKGVAR}/.workbuddy"
+export WORKBUDDY_USER_DATA_DIR="${TRIM_PKGVAR}/.workbuddy/app"
+export WORKBUDDY_REMOTE_DEBUGGING_PORT="${CDP_PORT}"
+export ELECTRON_DISABLE_SECURITY_WARNINGS=1
+unset WAYLAND_DISPLAY ELECTRON_RUN_AS_NODE
+exec "${DESKTOP_TREE_DIR}/workbuddy" --disable-gpu --disable-dev-shm-usage \\
+  --user-data-dir="${TRIM_PKGVAR}/.workbuddy/app"
+EOF
+    cat > "${bin_dir}/workbuddy-url-handler" <<EOF
+#!/bin/bash
+export HOME="${home_dir}" DISPLAY="${DESKTOP_DISPLAY}"
+export XDG_CONFIG_HOME="${home_dir}/.config" XDG_CACHE_HOME="${home_dir}/.cache"
+export XDG_DATA_HOME="${home_dir}/.local/share" XDG_RUNTIME_DIR="${xdg_runtime}"
+export DBUS_SESSION_BUS_ADDRESS="${dbus_addr}"
+export LANG="${DESKTOP_LANG}" LC_ALL="${DESKTOP_LANG}"
+export WORKBUDDY_CONFIG_DIR="${TRIM_PKGVAR}/.workbuddy"
+export WORKBUDDY_USER_DATA_DIR="${TRIM_PKGVAR}/.workbuddy/app"
+export WORKBUDDY_REMOTE_DEBUGGING_PORT="${CDP_PORT}"
+exec "${DESKTOP_TREE_DIR}/workbuddy" "\$@"
+EOF
+    chmod 755 "${bin_dir}/workbuddy-url-handler" 2>/dev/null || true
+    mkdir -p "${home_dir}/.local/share/applications"
+    cat > "${home_dir}/.local/share/applications/workbuddy.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=WorkBuddy
+Exec=${bin_dir}/workbuddy-url-handler %u
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/workbuddy;
+EOF
+    chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${bin_dir}" "${home_dir}/.local/share/applications" 2>/dev/null || true
+    chown -R "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${DESKTOP_TARGET_DIR}" 2>/dev/null || true
+    chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "${TRIM_PKGVAR}/.workbuddy" "${home_dir}" "${ws}/WorkBuddy" 2>/dev/null || true
+
+    cat > "${RUN_DIR}/desktop-start-info" <<EOF
+DISPLAY=${DESKTOP_DISPLAY}
+WS_PORT=${DESKTOP_PORT}
+CDP_PORT=${CDP_PORT}
+RUNTIME=${rsrc}
+DESKTOP_DIR=${DESKTOP_TREE_DIR}
+EOF
+
+    # Xkasmvnc（仅 loopback）
+    launch_desktop_script "${bin_dir}/launch-xkasmvnc.sh" "${TRIM_PKGVAR}/logs/xkasmvnc.log"
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if curl -fsS --max-time 1 "http://127.0.0.1:${DESKTOP_PORT}/" >/dev/null 2>&1; then
+            break
+        fi
+        if [ ! -d "/proc/$(pid_from_file "${RUN_DIR}/xkasmvnc.pid" 2>/dev/null)" ]; then
+            break
+        fi
+        sleep 0.25
+        i=$((i + 1))
+    done
+    if ! curl -fsS --max-time 1 "http://127.0.0.1:${DESKTOP_PORT}/" >/dev/null 2>&1; then
+        log_line "desktop start: Xkasmvnc not ready on ${DESKTOP_PORT} (see logs/xkasmvnc.log)"
+        stop_desktop_backend >/dev/null 2>&1 || true
+        return 1
+    fi
+    local addrs bad
+    addrs="$(ss -ltnH 2>/dev/null | awk -v p=":${DESKTOP_PORT}" '$4 ~ (p "$") { print $4 }' | sort -u)"
+    bad="$(printf '%s\n' "$addrs" | grep -v '^127\.0\.0\.1:' || true)"
+    if [ -n "$bad" ]; then
+        log_line "desktop start: Xkasmvnc listens on non-loopback address: $(printf '%s' "$bad" | tr '\n' ' ')"
+        stop_desktop_backend >/dev/null 2>&1 || true
+        return 1
+    fi
+
+    if command -v openbox >/dev/null 2>&1; then
+        launch_desktop_script "${bin_dir}/launch-openbox.sh" "${TRIM_PKGVAR}/logs/openbox.log"
+    fi
+    if command -v fcitx5 >/dev/null 2>&1; then
+        launch_desktop_script "${bin_dir}/launch-fcitx5.sh" "${TRIM_PKGVAR}/logs/fcitx5.log"
+    fi
+    launch_desktop_script "${bin_dir}/launch-electron.sh" "${TRIM_PKGVAR}/logs/electron.log"
+
+    wait_secs="${WB_DESKTOP_WAIT_SECONDS:-180}"
+    i=0
+    local cdp_ready=0
+    while [ "$i" -lt "$wait_secs" ]; do
+        if curl -fsS --max-time 1 "http://127.0.0.1:${CDP_PORT}/json/list" 2>/dev/null | grep -q '"type": "page"'; then
+            cdp_ready=1
+            break
+        fi
+        if ! desktop_pid_alive "$(pid_from_file "${RUN_DIR}/desktop.pid")"; then
+            break
         fi
         sleep 1
         i=$((i + 1))
     done
-    if proc_alive "$(pid_from_file "$PIDFILE_ADAPTER")"; then
-        log_line "warning: port ${SERVICE_PORT} not listening yet, process alive"
-        if ! browser_start; then
-            log_line "WARNING: headless browser failed (CDP ${CDP_PORT} unavailable, see above)"
+    if [ "$cdp_ready" -ne 1 ]; then
+        log_line "desktop start: Electron CDP not ready on ${CDP_PORT} within ${wait_secs}s (see logs/electron.log)"
+        stop_desktop_backend >/dev/null 2>&1 || true
+        return 1
+    fi
+
+    if command -v xdg-mime >/dev/null 2>&1; then
+        if [ "$(id -un)" = "${TRIM_USERNAME}" ]; then
+            HOME="$home_dir" XDG_DATA_HOME="${home_dir}/.local/share" XDG_CONFIG_HOME="${home_dir}/.config" \
+                xdg-mime default workbuddy.desktop x-scheme-handler/workbuddy >/dev/null 2>&1 || true
+        else
+            runuser -u "${TRIM_USERNAME}" -- env HOME="$home_dir" XDG_DATA_HOME="${home_dir}/.local/share" \
+                XDG_CONFIG_HOME="${home_dir}/.config" xdg-mime default workbuddy.desktop x-scheme-handler/workbuddy >/dev/null 2>&1 || true
         fi
+    fi
+    log_line "desktop backend started: display=${DESKTOP_DISPLAY} ws=127.0.0.1:${DESKTOP_PORT} cdp=127.0.0.1:${CDP_PORT} electron_pid=$(pid_from_file "${RUN_DIR}/desktop.pid" 2>/dev/null)"
+    return 0
+}
+
+# 仅按 pidfile 里的 PID 且 cmdline 命中预期模式才终止，避免 PID 复用误杀。
+kill_pidfile() {
+    local file="$1" pat="${2:-}" pat2="${3:-}" pid i cmd verify
+    pid="$(pid_from_file "$file")"
+    if [ -n "$pid" ] && [ -d "/proc/${pid}" ] && ! proc_is_zombie "$pid"; then
+        cmd="$(proc_cmdline "$pid")"
+        verify=0
+        if [ -z "$cmd" ]; then
+            verify=1
+        elif printf '%s' "$cmd" | grep -Fq -- "$pat"; then
+            if [ -z "$pat2" ] || printf '%s' "$cmd" | grep -Fq -- "$pat2"; then
+                verify=1
+            fi
+        fi
+        if [ "$verify" = "1" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            i=0
+            while [ -d "/proc/${pid}" ] && ! proc_is_zombie "$pid" && [ "$i" -lt 6 ]; do
+                sleep 1
+                i=$((i + 1))
+            done
+            if [ -d "/proc/${pid}" ] && ! proc_is_zombie "$pid"; then
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+        fi
+    fi
+    rm -f "$file"
+}
+
+kill_pids_matching() {
+    local pattern="$1" sig="${2:-TERM}" pid cmd
+    for pid in $(pgrep -f -- "$pattern" 2>/dev/null || true); do
+        [ "$pid" = "$$" ] && continue
+        [ "$pid" = "$PPID" ] && continue
+        proc_is_zombie "$pid" && continue
+        cmd="$(proc_cmdline "$pid")"
+        [ -z "$cmd" ] && continue
+        case "$cmd" in
+            *"/cmd/main"*) continue ;;
+            *"pgrep "*|*"grep "*) continue ;;
+        esac
+        kill "-$sig" "$pid" 2>/dev/null || true
+    done
+}
+
+stop_desktop_backend() {
+    local i tnum pid
+    tnum="$(desktop_tnum)"
+
+    kill_pidfile "${RUN_DIR}/desktop.pid" "${DESKTOP_TREE_DIR}/workbuddy"
+    kill_pids_matching "user-data-dir=${TRIM_PKGVAR}/.workbuddy/app" TERM
+    kill_pids_matching "$(ere_escape "${DESKTOP_TREE_DIR}")/workbuddy" TERM
+    kill_pidfile "${RUN_DIR}/fcitx5.pid" "fcitx5"
+    kill_pidfile "${RUN_DIR}/openbox.pid" "openbox"
+    kill_pidfile "${RUN_DIR}/xkasmvnc.pid" "Xkasmvnc" "${DESKTOP_DISPLAY}"
+    kill_pidfile "${RUN_DIR}/dbus.pid" "dbus-daemon"
+
+    i=0
+    while { tcp_port_busy "$CDP_PORT" || tcp_port_busy "$DESKTOP_PORT" \
+            || [ -e "/tmp/.X${tnum}-lock" ] || [ -e "/tmp/.X11-unix/X${tnum}" ]; } && [ "$i" -lt 10 ]; do
+        pid="$(pid_from_file "${RUN_DIR}/desktop.pid" 2>/dev/null || true)"
+        if [ -n "$pid" ] && ! desktop_pid_alive "$pid"; then :; fi
+        sleep 1
+        i=$((i + 1))
+    done
+
+    # 仍有本实例桌面进程时强制清理
+    if pgrep -f -- "$(ere_escape "${DESKTOP_TREE_DIR}")/workbuddy" >/dev/null 2>&1; then
+        kill_pids_matching "$(ere_escape "${DESKTOP_TREE_DIR}")/workbuddy" KILL
+    fi
+    if pgrep -f -- "user-data-dir=${TRIM_PKGVAR}/.workbuddy/app" >/dev/null 2>&1; then
+        kill_pids_matching "user-data-dir=${TRIM_PKGVAR}/.workbuddy/app" KILL
+    fi
+
+    # 若本实例曾启动 desktop（有 start-info），清理可能残留的 X lock/socket
+    if [ -f "${RUN_DIR}/desktop-start-info" ] && [ -n "$(pid_from_file "${RUN_DIR}/xkasmvnc.pid" 2>/dev/null || true)" ]; then
+        pid="$(pid_from_file "${RUN_DIR}/xkasmvnc.pid")"
+        if [ -d "/proc/${pid}" ] && ! proc_is_zombie "$pid"; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    if [ -f "${RUN_DIR}/desktop-start-info" ]; then
+        rm -f "/tmp/.X${tnum}-lock" "/tmp/.X11-unix/X${tnum}" 2>/dev/null || true
+    fi
+    rm -f "${RUN_DIR}/desktop.pid" "${RUN_DIR}/xkasmvnc.pid" "${RUN_DIR}/openbox.pid" \
+          "${RUN_DIR}/fcitx5.pid" "${RUN_DIR}/dbus.pid" "${RUN_DIR}/desktop-start-info"
+
+    if tcp_port_busy "$DESKTOP_PORT" || [ -e "/tmp/.X${tnum}-lock" ] || [ -e "/tmp/.X11-unix/X${tnum}" ]; then
+        log_line "stop desktop backend: resources still busy (ws=${DESKTOP_PORT}, display=${DESKTOP_DISPLAY})"
+        return 1
+    fi
+    return 0
+}
+
+preflight_target() {
+    local target="$1"
+    case "$target" in
+        web)     preflight_check ;;
+        desktop) desktop_preflight ;;
+        *)       return 1 ;;
+    esac
+}
+
+start_backend() {
+    local target="$1" node="$2" ws="$3" token="$4"
+    case "$target" in
+        web)     start_web_backend "$node" "$ws" "$token" ;;
+        desktop) start_desktop_backend "$node" "$ws" ;;
+        *)       return 1 ;;
+    esac
+}
+
+stop_backend() {
+    case "${1:-}" in
+        web)     stop_web_backend ;;
+        desktop) stop_desktop_backend ;;
+        *)       return 1 ;;
+    esac
+}
+
+# 模式切换：预检 → 停旧 → 起新 → 成功才原子写 etc/mode；失败回滚旧模式
+ # 切换过程中收到 TERM/INT：停止半启动的目标后端并拉起原模式，保持 mode 文件不变。
+ on_switch_signal() {
+    local sig="$1"
+    trap '' TERM INT
+    log_line "mode switch interrupted by ${sig}; rolling back to ${SWITCH_PREV:-web}"
+    mode_error "switch ${SWITCH_PREV:-web}->${SWITCH_TARGET:-unknown} interrupted by ${sig}; rolling back"
+    write_mode_state "rolling-back" "${SWITCH_PREV:-web}" "interrupted by ${sig}"
+    if [ -n "${SWITCH_TARGET:-}" ]; then
+        stop_backend "$SWITCH_TARGET" >/dev/null 2>&1 || true
+    fi
+    if [ "${SWITCH_PREV:-web}" = "desktop" ]; then
+        stop_web_backend >/dev/null 2>&1 || true
+    else
+        stop_desktop_backend >/dev/null 2>&1 || true
+    fi
+    if [ -n "${SWITCH_NODE:-}" ] && start_backend "${SWITCH_PREV:-web}" "$SWITCH_NODE" "${SWITCH_WS:-}" "${SWITCH_TOKEN:-}"; then
+        write_mode_state "ready" "${SWITCH_PREV:-web}" "interrupted by ${sig}; rolled back"
+        log_line "mode switch interrupted; ${SWITCH_PREV:-web} restored"
+    else
+        write_mode_state "degraded" "${SWITCH_PREV:-web}" "interrupted by ${sig}; rollback failed"
+        log_line "mode switch interrupted; rollback ${SWITCH_PREV:-web} failed"
+    fi
+    exit 143
+}
+
+switch_mode() {
+    local target="$1" current node ws token reason=""
+    mkdir -p "$RUN_DIR" "${TRIM_PKGVAR}/etc" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+    normalize_mode_file >/dev/null
+    current="$(effective_mode)"
+
+    if ! gateway_running; then
+        if [ "$current" != "$target" ]; then
+            atomic_write_file "$MODE_PREV_FILE" "$current" 600 || true
+            atomic_write_file "$MODE_FILE" "$target" 600 || true
+        fi
+        write_mode_state "idle" "$target" "service stopped; mode saved"
+        echo "服务未运行，已保存期望模式：${target}（下次启动生效）"
         return 0
     fi
-    log_line "process exited and port ${SERVICE_PORT} is not listening"
+
+    if ! node="$(locate_node)"; then
+        fail_line "未找到 Node.js v22 运行时。"
+        return 1
+    fi
+    ws="$(workspace_dir)"
+    token="$(cat "$TOKEN_PATH" 2>/dev/null || true)"
+
+    if [ "$current" = "$target" ] && mode_backend_healthy "$target"; then
+        write_mode_state "ready" "$target" ""
+        echo "当前已是 ${target} 模式且后端健康"
+        return 0
+    fi
+
+    if ! preflight_target "$target"; then
+        log_line "mode switch ${current}->${target} rejected by preflight"
+        mode_error "switch ${current}->${target} rejected by preflight"
+        echo "目标模式 ${target} 预检失败；当前 ${current} 模式保持不变" >&2
+        return 1
+    fi
+
+    log_line "mode switch: ${current} -> ${target}"
+    SWITCH_PREV="$current"
+    SWITCH_TARGET="$target"
+    SWITCH_NODE="$node"
+    SWITCH_WS="$ws"
+    SWITCH_TOKEN="$token"
+    trap 'on_switch_signal SIGTERM' TERM
+    trap 'on_switch_signal SIGINT' INT
+    write_mode_state "stopping-old" "$current" "switching to ${target}"
+    if ! stop_backend "$current"; then
+        reason="failed to stop ${current} backend"
+    fi
+    if [ -z "$reason" ] && [ "$target" = "desktop" ]; then
+        stop_web_backend >/dev/null 2>&1 || true
+    fi
+    if [ -z "$reason" ] && [ "$target" = "web" ]; then
+        stop_desktop_backend >/dev/null 2>&1 || true
+    fi
+
+    if [ -n "$reason" ]; then
+        mode_error "switch ${current}->${target}: ${reason}"
+        write_mode_state "rolling-back" "$current" "$reason"
+        if start_backend "$current" "$node" "$ws" "$token"; then
+            write_mode_state "ready" "$current" "$reason"
+        else
+            write_mode_state "degraded" "$current" "$reason"
+        fi
+        echo "切换失败（${reason}），已回退到 ${current} 模式" >&2
+        return 1
+    fi
+
+    write_mode_state "starting-target" "$target" ""
+    if start_backend "$target" "$node" "$ws" "$token"; then
+        atomic_write_file "$MODE_PREV_FILE" "$current" 600 || true
+        atomic_write_file "$MODE_FILE" "$target" 600 || true
+        chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$MODE_FILE" "$MODE_PREV_FILE" "$MODE_STATE_FILE" 2>/dev/null || true
+        write_mode_state "ready" "$target" ""
+        log_line "mode switched: ${current} -> ${target}"
+        echo "已切换到 ${target} 模式"
+        return 0
+    fi
+
+    reason="${target} backend failed to start"
+    log_line "mode switch failed: ${reason}; rolling back to ${current}"
+    mode_error "switch ${current}->${target}: ${reason}"
+    write_mode_state "rolling-back" "$current" "$reason"
+    stop_backend "$target" >/dev/null 2>&1 || true
+    if start_backend "$current" "$node" "$ws" "$token"; then
+        write_mode_state "ready" "$current" "$reason"
+        echo "切换到 ${target} 失败，已回退到 ${current} 模式" >&2
+    else
+        write_mode_state "degraded" "$current" "$reason"
+        fail_line "切换到 ${target} 失败，且回退 ${current} 也失败；服务不可用"
+        echo "切换到 ${target} 失败，回退 ${current} 也失败（degraded）" >&2
+    fi
     return 1
 }
 
-# daemon 派生的子进程（CLI、MCP server、sandbox 助手）不匹配 APP_PROC_PATTERN。
-# 收集包用户名下的所有进程，外加 cmdline 带真实应用路径或浏览器 profile 的进程。
+mode_status() {
+    local raw prev
+    raw="$(read_mode_file_raw "$MODE_FILE")"
+    prev="$(read_mode_file_raw "$MODE_PREV_FILE")"
+    echo "mode: ${raw:-<missing>} (prev: ${prev:-<none>})"
+    if [ -r "$MODE_STATE_FILE" ]; then
+        echo "state: $(cat "$MODE_STATE_FILE")"
+    else
+        echo "state: no state file"
+    fi
+    if gateway_running; then echo "gateway: running"; else echo "gateway: stopped"; fi
+    if web_backend_healthy; then echo "web backend: running"; else echo "web backend: stopped"; fi
+    if desktop_backend_healthy; then echo "desktop backend: running"; else echo "desktop backend: stopped"; fi
+}
+
+# ============================================================================
+# 8. 生命周期：start / stop / status
+# ============================================================================
+
+start_process() {
+    local node ws token i mode tnum
+
+    # 无论走哪条分支，先确认端口归属：外部监听者必须直接报错
+    if service_port_busy && [ "$(port_holder "$SERVICE_PORT")" != "self" ]; then
+        fail_line "端口 ${SERVICE_PORT} 已被其他进程占用（非本应用）。请先停止占用进程（例如：sudo fuser -k ${SERVICE_PORT}/tcp）后重试。"
+        return 1
+    fi
+
+    mkdir -p "$RUN_DIR" "${TRIM_PKGVAR}/etc" "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+    normalize_mode_file >/dev/null
+    mode="$(effective_mode)"
+    tnum="$(desktop_tnum)"
+
+    # 目标模式已在运行且健康：直接成功（确保 web 模式下无头浏览器也在）
+    if gateway_running && mode_backend_healthy "$mode"; then
+        if [ "$mode" = "web" ] && ! browser_is_up; then
+            if ! browser_start; then
+                log_line "WARNING: adapter is running but headless browser failed to start (CDP ${CDP_PORT} unavailable); monitor / workbuddy-desktop skill will not work until 'cmd/main browser-start' succeeds"
+            fi
+        fi
+        write_mode_state "ready" "$mode" ""
+        return 0
+    fi
+
+    # 上次异常退出留下的自家进程/端口/显示锁：先清干净，避免 half-started 状态
+    if [ -n "$(list_own_pids | head -n 1)" ] \
+        || [ "$(port_holder "$SERVICE_PORT")" = "self" ] \
+        || [ "$(port_holder "$WEB_PORT")" = "self" ] \
+        || [ "$(port_holder "$DESKTOP_PORT")" = "self" ] \
+        || [ "$(port_holder "$CDP_PORT")" = "self" ] \
+        || [ -e "/tmp/.X${tnum}-lock" ] \
+        || [ -e "/tmp/.X11-unix/X${tnum}" ]; then
+        log_line "found own leftover processes/ports/display before start; stopping them first"
+        stop_process || true
+    fi
+
+    if ! node="$(locate_node)"; then
+        fail_line "未找到 Node.js v22 运行时。请先在飞牛应用中心安装 Node.js v22（本应用依赖 nodejs_v22）。"
+        write_mode_state "degraded" "$mode" "node runtime missing"
+        return 1
+    fi
+    if [ ! -f "$ADAPTER_ENTRY" ]; then
+        fail_line "应用文件缺失：${ADAPTER_ENTRY}"
+        return 1
+    fi
+    if [ ! -f "$GATEWAY_ENTRY" ]; then
+        fail_line "应用文件缺失：${GATEWAY_ENTRY}"
+        return 1
+    fi
+
+    ws="$(workspace_dir)"
+    mkdir -p "$ws" "${TRIM_PKGVAR}/etc" "${TRIM_PKGVAR}/log" "${TRIM_PKGVAR}/logs" \
+             "${TRIM_PKGVAR}/home" "${TRIM_PKGVAR}/data" "${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+    chmod 700 "${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+    token_ensure
+    token="$(cat "$TOKEN_PATH" 2>/dev/null)"
+    fix_ownership
+
+    # 目标模式预检在启动任何后端之前完成：desktop 失败直接回退 web，不留半启动状态
+    if ! preflight_check; then
+        log_line "start preflight failed (mode=${mode})"
+        write_mode_state "degraded" "$mode" "preflight failed"
+        return 1
+    fi
+    if [ "$mode" = "desktop" ] && ! desktop_preflight; then
+        log_line "desktop preflight failed at boot; falling back to web mode"
+        mode_error "boot: desktop preflight failed; falling back to web"
+        atomic_write_file "$MODE_PREV_FILE" "desktop" 600 || true
+        atomic_write_file "$MODE_FILE" "web" 600 || true
+        chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$MODE_FILE" "$MODE_PREV_FILE" 2>/dev/null || true
+        mode="web"
+    fi
+
+    log_line "Starting WorkBuddy 5.11.8: mode=${mode} node=${node} adapter=${ADAPTER_ENTRY} gateway=${GATEWAY_ENTRY} workspace=${ws} port=${SERVICE_PORT} web_port=${WEB_PORT} desktop_port=${DESKTOP_PORT} cdp=${CDP_PORT} oauth_base=${OAUTH_BASE}"
+    write_mode_state "starting-target" "$mode" "boot"
+
+    if ! gateway_start "$node" "$ws"; then
+        log_line "gateway failed to start on port ${SERVICE_PORT} (mode=${mode})"
+        stop_process >/dev/null 2>&1 || true
+        write_mode_state "degraded" "$mode" "gateway failed to start"
+        return 1
+    fi
+
+    if start_backend "$mode" "$node" "$ws" "$token"; then
+        write_mode_state "ready" "$mode" ""
+        log_line "started in ${mode} mode"
+        return 0
+    fi
+
+    if [ "$mode" = "desktop" ]; then
+        log_line "desktop backend failed at boot; falling back to web mode"
+        mode_error "boot: desktop backend failed; falling back to web"
+        atomic_write_file "$MODE_PREV_FILE" "desktop" 600 || true
+        atomic_write_file "$MODE_FILE" "web" 600 || true
+        chown "${TRIM_USERNAME}:${TRIM_GROUPNAME}" "$MODE_FILE" "$MODE_PREV_FILE" 2>/dev/null || true
+        write_mode_state "starting-target" "web" "desktop boot failed; fallback to web"
+        if start_backend web "$node" "$ws" "$token"; then
+            write_mode_state "ready" "web" "desktop boot failed; fallback to web"
+            echo "桌面模式启动失败，已自动回退到 Web 模式（详情见 ${MODE_ERROR_LOG} 与 ${TRIM_PKGVAR}/logs/electron.log）" >&2
+            return 0
+        fi
+        mode="web"
+    fi
+
+    log_line "start failed in ${mode} mode"
+    stop_process >/dev/null 2>&1 || true
+    write_mode_state "degraded" "$mode" "${mode} backend failed to start"
+    return 1
+}
+
+# daemon 派生的子进程（CLI、MCP server、sandbox 助手）不一定匹配 APP_PROC_PATTERN。
+# 只收本实例的进程：自身路径匹配、浏览器 profile、cmdline 带本实例 TRIM_PKGVAR 的进程，
+# 以及环境变量 WB_DATA_DIR 恰好等于本实例 TRIM_PKGVAR 的进程。
+# 绝不按"包用户名下的全部进程"收：开发/测试时包用户可能与宿主服务同用户（如 uid 953），
+# 那样会把 DSH 等无关进程当成 daemon 子进程杀掉。
 app_orphan_pids() {
-    local real_app pids pid cmd
-    real_app="$(readlink -f "$TRIM_APPDEST" 2>/dev/null || printf '%s' "$TRIM_APPDEST")"
+    local pids pid cmd
     pids="$(
         {
-            pgrep -u "${TRIM_USERNAME}" 2>/dev/null || true
-            pgrep -f -- "${real_app}/" 2>/dev/null || true
+            list_own_pids
             pgrep -f -- "user-data-dir=${BROWSER_PROFILE_DIR}" 2>/dev/null || true
+            for pid in $(pgrep -u "${TRIM_USERNAME}" 2>/dev/null || true); do
+                if [ -r "/proc/${pid}/environ" ] \
+                    && { tr '\0' '\n' < "/proc/${pid}/environ" || true; } 2>/dev/null \
+                    | grep -Fqx -- "WB_DATA_DIR=${TRIM_PKGVAR}"; then
+                    printf '%s\n' "$pid"
+                fi
+            done
         } | grep -E '^[0-9]+$' | sort -u
     )"
     for pid in $pids; do
         [ "$pid" = "$$" ] && continue
         [ "$pid" = "$PPID" ] && continue
+        proc_is_zombie "$pid" && continue
         cmd="$(proc_cmdline "$pid")"
         [ -z "$cmd" ] && continue
         case "$cmd" in
@@ -549,9 +1697,26 @@ app_orphan_pids() {
 }
 
 stop_process() {
-    local pid i orphans left
-    log_line "Stopping WorkBuddy ..."
+    local pid i orphans left mode tnum
+    mode="$(effective_mode)"
+    tnum="$(desktop_tnum)"
+    log_line "Stopping WorkBuddy (mode=${mode}) ..."
     browser_stop
+    stop_desktop_backend >/dev/null 2>&1 || log_line "WARNING: desktop backend did not release all resources"
+
+    pid="$(pid_from_file "$PIDFILE_GATEWAY")"
+    if [ -n "$pid" ] && gateway_proc_alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        i=0
+        while gateway_proc_alive "$pid" && [ "$i" -lt 8 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if gateway_proc_alive "$pid"; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "${PIDFILE_GATEWAY}"
 
     pid="$(pid_from_file "$PIDFILE_ADAPTER")"
     if [ -n "$pid" ] && proc_alive "$pid"; then
@@ -593,57 +1758,65 @@ stop_process() {
         fi
     fi
 
-    # 确认端口释放且没有残留进程
+    # 确认端口/显示释放且没有残留进程
     i=0
-    while { tcp_port_busy "$SERVICE_PORT" || tcp_port_busy "$CDP_PORT"; } && [ "$i" -lt 6 ]; do
+    while { tcp_port_busy "$SERVICE_PORT" || tcp_port_busy "$WEB_PORT" || tcp_port_busy "$CDP_PORT" || tcp_port_busy "$DESKTOP_PORT" \
+            || [ -e "/tmp/.X${tnum}-lock" ] || [ -e "/tmp/.X11-unix/X${tnum}" ]; } && [ "$i" -lt 8 ]; do
         sleep 1
         i=$((i + 1))
     done
     if tcp_port_busy "$SERVICE_PORT"; then
         log_line "WARNING: port ${SERVICE_PORT} still in use after stop (owner=$(port_holder "$SERVICE_PORT"))"
     fi
+    if tcp_port_busy "$WEB_PORT"; then
+        log_line "WARNING: internal web port ${WEB_PORT} still in use after stop (owner=$(port_holder "$WEB_PORT"))"
+    fi
     if tcp_port_busy "$CDP_PORT"; then
         log_line "WARNING: CDP port ${CDP_PORT} still in use after stop (not ours, e.g. old WorkBuddy)"
+    fi
+    if tcp_port_busy "$DESKTOP_PORT"; then
+        log_line "WARNING: desktop port ${DESKTOP_PORT} still in use after stop (owner=$(port_holder "$DESKTOP_PORT"))"
+    fi
+    if [ -e "/tmp/.X${tnum}-lock" ] || [ -e "/tmp/.X11-unix/X${tnum}" ]; then
+        log_line "WARNING: display ${DESKTOP_DISPLAY} lock/socket still present after stop"
     fi
     left="$(app_orphan_pids)"
     if [ -n "$left" ]; then
         log_line "WARNING: processes still alive after stop: $(printf '%s' "$left" | tr '\n' ' ')"
     else
-        log_line "stopped (port ${SERVICE_PORT} free, no ${TRIM_USERNAME} processes left)"
+        log_line "stopped (ports ${SERVICE_PORT}/${WEB_PORT}/${DESKTOP_PORT} free, no own processes left)"
     fi
+    write_mode_state "idle" "$mode" "stopped"
     return 0
 }
 
 status() {
-    local pid
-    # 端口在监听时必须归属本应用
-    if service_port_busy && [ "$(port_holder "$SERVICE_PORT")" != "self" ]; then
-        return 1
-    fi
-    pid="$(pid_from_file "$PIDFILE_ADAPTER")"
-    if [ -n "$pid" ] && proc_alive "$pid"; then
-        return 0
-    fi
-    if [ -n "$pid" ] && [ ! -d "/proc/${pid}" ]; then
-        rm -f "${PIDFILE_ADAPTER}"
-    fi
-    pid="$(list_own_pids | head -n 1)"
-    if [ -n "$pid" ] && proc_alive "$pid"; then
-        printf '%s' "$pid" > "${PIDFILE_ADAPTER}" 2>/dev/null || true
-        return 0
-    fi
-    # 监听者已确认归属本应用（port_holder=self），即使 pgrep 没列出来也算运行中
-    if service_port_busy; then
-        return 0
-    fi
-    return 1
+    local mode
+    mode="$(effective_mode)"
+    gateway_running || return 1
+    mode_backend_healthy "$mode" || return 1
+    return 0
 }
 
 status_all() {
-    if status; then
-        echo "adapter: running (pid $(pid_from_file "$PIDFILE_ADAPTER" 2>/dev/null), port ${SERVICE_PORT})"
+    local gpid apid mode phase
+    mode="$(effective_mode)"
+    phase="$(sed -n 's/.*"phase":"\([^"]*\)".*/\1/p' "$MODE_STATE_FILE" 2>/dev/null | head -n 1)"
+    gpid="$(gateway_pid)"
+    gateway_proc_alive "$gpid" || gpid="$(own_gateway_pid 2>/dev/null || true)"
+    if [ -n "$gpid" ] && gateway_proc_alive "$gpid"; then
+        if service_port_busy; then
+            echo "gateway: running (pid ${gpid}, port ${SERVICE_PORT}, mode ${mode}${phase:+, phase ${phase}})"
+        else
+            echo "gateway: process alive (pid ${gpid}), port ${SERVICE_PORT} not listening"
+        fi
     else
-        echo "adapter: stopped (port ${SERVICE_PORT})"
+        echo "gateway: stopped (port ${SERVICE_PORT})"
+    fi
+    if web_backend_healthy; then
+        echo "web backend: running (adapter pid $(pid_from_file "$PIDFILE_ADAPTER" 2>/dev/null), 127.0.0.1:${WEB_PORT})"
+    else
+        echo "web backend: stopped (127.0.0.1:${WEB_PORT})"
     fi
     if browser_is_up; then
         if tcp_port_busy "$CDP_PORT"; then
@@ -653,6 +1826,11 @@ status_all() {
         fi
     else
         echo "browser: stopped (cdp ${CDP_PORT})"
+    fi
+    if desktop_backend_healthy; then
+        echo "desktop backend: running (display ${DESKTOP_DISPLAY}, ws 127.0.0.1:${DESKTOP_PORT}, cdp 127.0.0.1:${CDP_PORT})"
+    else
+        echo "desktop backend: stopped (display ${DESKTOP_DISPLAY}, ws ${DESKTOP_PORT})"
     fi
     if [ -s "$DB_PATH" ]; then
         echo "data: ${DB_PATH} present"
@@ -671,11 +1849,21 @@ status_all() {
 # ============================================================================
 
 case "${1:-}" in
-    start)           start_process ;;
-    stop)            stop_process ;;
-    restart)         stop_process; sleep 1; start_process ;;
+    start)           acquire_lock || exit 1; start_process ;;
+    stop)            acquire_lock || exit 1; stop_process ;;
+    restart)         acquire_lock || exit 1; stop_process; sleep 1; start_process ;;
     status)          if status; then exit 0; else exit 3; fi ;;
     status-all)      status_all ;;
+    mode-status)     mode_status ;;
+    set-mode|mode|switch-mode)
+                     target="${2:-}"
+                     if ! valid_mode "$target"; then
+                         echo "用法: $0 set-mode <web|desktop>" >&2
+                         exit 2
+                     fi
+                     acquire_lock || exit 1
+                     switch_mode "$target"
+                     ;;
     browser-start)   browser_start ;;
     browser-stop)    browser_stop ;;
     browser-status)  if browser_is_up; then echo "browser: running"; exit 0; else echo "browser: stopped"; exit 3; fi ;;

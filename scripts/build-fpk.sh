@@ -21,7 +21,7 @@
 #   2) python3 scripts/asar_extract.py 解包 app.asar 到 <work>/app/runtime，
 #      再合并 app.asar.unpacked 的内容，并重建 8 条相对符号链接
 #   3) python3 scripts/patch_runtime_server.py 打 OAuth 回调基址环境变量补丁
-#   4) 复制 fpk/base 与 fpk/patched/app/adapter，生成图标
+#   4) 复制 fpk/base 与 fpk/patched/app/{adapter,gateway}，生成图标
 #   5) fnpack build --nosign 出包
 #
 set -euo pipefail
@@ -101,12 +101,13 @@ log "组装应用骨架"
 cp -a "$REPO/fpk/base/." "$BUILD/"
 mkdir -p "$APP"
 cp -a "$REPO/fpk/patched/app/adapter" "$APP/adapter"
+cp -a "$REPO/fpk/patched/app/gateway" "$APP/gateway"
 mkdir -p "$APP/ui/images"
 cp -f "$ICON64" "$BUILD/ICON.PNG"
 cp -f "$ICON256" "$BUILD/ICON_256.PNG"
 cp -f "$ICON64" "$APP/ui/images/icon_64.png"
 cp -f "$ICON256" "$APP/ui/images/icon_256.png"
-chmod 755 "$APP/adapter/server.mjs" "$APP/adapter/daemon-entry.cjs" 2>/dev/null || true
+chmod 755 "$APP/adapter/server.mjs" "$APP/adapter/daemon-entry.cjs" "$APP/gateway/server.mjs" 2>/dev/null || true
 chmod 755 "$BUILD/cmd/"* 2>/dev/null || true
 
 # 3) 解包 asar + 合并 unpacked ----------------------------------------------

@@ -25,6 +25,7 @@ RUNTIME_FILES=(
     preload/index.js
 )
 ADAPTER_FILES=( server.mjs daemon-entry.cjs shim.js )
+GATEWAY_FILES=( server.mjs )
 # daemon 通过 <resourcesPath>/app.asar.unpacked 解析随包资源，需要这 8 个符号链接
 UNPACKED_LINKS=( cli resources node_modules main preload renderer native tencent-docs )
 # cli 下的二进制（fnpack 可能丢失可执行位）
@@ -61,11 +62,15 @@ check_payload() {
     for rel in "${ADAPTER_FILES[@]}"; do
         [ -e "${ADAPTER_DIR}/${rel}" ] || abort "应用文件不完整：缺少 adapter/${rel}"
     done
+    for rel in "${GATEWAY_FILES[@]}"; do
+        [ -e "${TRIM_APPDEST}/gateway/${rel}" ] || abort "应用文件不完整：缺少 gateway/${rel}"
+    done
 }
 
 # 2) 可执行位修复
 restore_exec_bits() {
     chmod +x "${ADAPTER_DIR}/server.mjs" "${ADAPTER_DIR}/daemon-entry.cjs" 2>/dev/null || true
+    chmod +x "${TRIM_APPDEST}/gateway/server.mjs" 2>/dev/null || true
     if [ -d "${RUNTIME_DIR}/cli" ]; then
         local expr=() first=1 n
         for n in "${CLI_EXECUTABLES[@]}"; do
