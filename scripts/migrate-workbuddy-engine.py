@@ -1084,6 +1084,16 @@ def collect_external_refs(cfg, pairs, em, mapping):
     return sorted(refs)
 
 
+# Ephemeral Unix socket paths created by the old sandbox-center process.  Data
+# and logs reference them, but they die with the old process and are not files
+# the new service can copy or read.  Ignore them as external data references.
+EPHEMERAL_SOCKET_RE = re.compile(r"^/(?:tmp|var/tmp)/workbuddy-sandbox-center-[^/]*\.sock$")
+
+
+def is_ephemeral_runtime_ref(path):
+    return bool(EPHEMERAL_SOCKET_RE.match(path or ""))
+
+
 def analyze_external(cfg, pairs, em, mapping, copy_actions=None, existing_copies=None):
     copy_actions = copy_actions if copy_actions is not None else []
     existing_copies = existing_copies or []
@@ -1099,6 +1109,9 @@ def analyze_external(cfg, pairs, em, mapping, copy_actions=None, existing_copies
             continue
         # mapping (internal or external) -- target check done separately
         if mapped_hit(r, mapping):
+            continue
+        if is_ephemeral_runtime_ref(r):
+            warnings.append(f"跳过旧进程的临时运行时 socket 引用（停旧后失效）: {r}")
             continue
         # explicitly authorized external
         if any(r == a or r.startswith(a.rstrip("/") + "/") for a in cfg.get("authorize_external") or []):

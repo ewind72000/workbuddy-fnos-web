@@ -185,6 +185,9 @@ with tempfile.TemporaryDirectory() as td:
     dstp = os.path.join(td, "target", "external", "sub-12345678")
     maps = m.build_extra_mappings(cfg, [], [{"src": ext, "dst": dstp}])
     assert (ext, dstp) in maps and (os.path.join(home, "Restored-X", "sub"), dstp) in maps, maps
+assert m.is_ephemeral_runtime_ref("/tmp/workbuddy-sandbox-center-abc-123.sock")
+assert not m.is_ephemeral_runtime_ref("/tmp/user-data.db")
+assert not m.is_ephemeral_runtime_ref("/tmp/workbuddy-sandbox-center-x/other.sock")
 print("process classification assertions OK")
 PYTEST
 echo "ALL MIGRATION SELFTEST PASSED"
