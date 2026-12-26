@@ -25,6 +25,10 @@
 - 修正无头 Chromium 经 `runuser` 以包用户启动时缺少 `HOME`/`XDG_*`，导致 crashpad 报 `--database is required`；启动前同步修正浏览器 profile 与 HOME 子目录属主。
 - 修正以 root 运行 `cmd/main` 时 `var/run` 归 root 所有，导致桌面启动器写 pid 报 `Permission denied`；新增 `prepare_runtime_dirs` 在启动/加锁前将运行目录交给包用户，`mode-generation` 原子写入，`dbus-daemon` 改为以包用户启动。
 - 加固桌面停止/残留清理：按本实例唯一参数与脚本路径匹配（不碰旧版或 fygo 桌面），确认 Xkasmvnc 退出后才释放 X lock/socket，避免产生孤儿 X 服务并误报 display 冲突。
+- 修正 Web 适配层与内置扩展的互通：把扩展下发的 `wb-extension://<id>/...` 资源 URL 改写为 `/_wb/ext/<id>/...` 并由适配层静态服务，同时在 `wb:invoke` 的 Web 上下文中注入 main 窗口的 trusted subject，修复「数据导入」等扩展页的 `Extension Local RPC caller identity is missing` 报错。
+- 修正 Web 适配层 `localModels.getDeploymentPlan` 返回 `{}` 导致「设置 → 模型」页崩溃（读取 `engine.ready`）：返回结构合法的默认计划，模型设置页可正常打开并展示模型列表。
+- 修正「设置 → 套餐与积分」内嵌 iframe 因第三方 Cookie 被浏览器拦截导致扫码后仍停留在二维码的问题：改为提示并在新标签页打开官方登录/套餐页面。
+- 补充 Web 适配层网络上下文：`WB_OAUTH_REDIRECT_BASE` 未设置时 `cmd/main` 自动使用本机首个 LAN IPv4（`http://<LAN_IP>:28471/_wb`）；部署 at-rest 凭据引导文件后云端 API 401 问题消失。
 - 真机 fnOS 部署验证：旧 WorkBuddy 数据迁移校验通过（101,440 文件、DB quick_check、JSON 改写 0 mismatch）；Web 与桌面双向热切换、失败回滚与 web 入口回归通过（见 `docs/dual-mode-plan.md` §16）。
 
 ### 说明

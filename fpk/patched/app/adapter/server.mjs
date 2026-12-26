@@ -53,6 +53,60 @@ const UI_REAL_ROOT = (() => {
 })();
 const SHIM_FILE = path.join(HERE, 'shim.js');
 const LOG_FOLDER = path.join(DATA_ROOT, 'logs');
+// 内置/用户扩展的资源根目录。守护进程给前端的扩展清单里，资源地址都是
+// wb-extension://<id>/...；普通浏览器不认识这个自定义协议，因此为 Web 端
+// 把它们改写到本服务的 /_wb/ext/<id>/...，并从下列目录静态提供文件。
+const EXT_ASSET_ROOTS = [
+  path.join(APP_ROOT, 'resources', 'extensions'),
+  path.join(DATA_ROOT, 'extensions'),
+  path.join(DATA_ROOT, '.workbuddy', 'extensions'),
+  path.join(DATA_ROOT, '.workbuddy', 'extensions-dev'),
+];
+const EXT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const EXT_URL_RE = /wb-extension:\/\/([A-Za-z0-9][A-Za-z0-9._-]*)([^\s"'`<>]*)/g;
+
+// Web 端所有页面都运行在同一个受 token 保护的主窗口里（没有 Electron 的多窗口 /
+// 扩展 iframe 隔离）。Electron 会按 IPC sender 给 wb:invoke 构造可信 subject；
+// Web 端必须补上同等的主窗口内置 subject，否则守护进程的扩展本地 RPC 会报
+// “Extension Local RPC caller identity is missing”。
+const WEB_MAIN_SUBJECT = Object.freeze({
+  type: 'window',
+  moduleId: 'main',
+  kind: 'builtin',
+  scopes: [],
+  metadata: Object.freeze({ appId: 'main', storageScope: 'shared', windowId: 'main' }),
+});
+
+function buildHostInvokeContext(rawContext) {
+  const base = rawContext && typeof rawContext === 'object' && !Array.isArray(rawContext)
+    ? { ...rawContext }
+    : {};
+  base.callerId = '__host__';
+  base.subject = { ...WEB_MAIN_SUBJECT, instanceId: 'web-main' };
+  return base;
+}
+
+function rewriteExtensionUrls(value, origin) {
+  if (!origin) return value;
+  if (typeof value === 'string') {
+    if (!value.includes('wb-extension://')) return value;
+    return value.replace(EXT_URL_RE, (_match, id, rest) => `${origin}/_wb/ext/${id}${rest || ''}`);
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const next = rewriteExtensionUrls(value[i], origin);
+      if (next !== value[i]) value[i] = next;
+    }
+    return value;
+  }
+  if (value && typeof value === 'object') {
+    for (const key of Object.keys(value)) {
+      const next = rewriteExtensionUrls(value[key], origin);
+      if (next !== value[key]) value[key] = next;
+    }
+  }
+  return value;
+}
 
 // OAuth 回调基址解析。MCP 的 OAuth redirect_uri 必须指向用户浏览器可达的 http(s)
 // 地址（局域网或 Tailscale），不能是 workbuddy:// deep link。解析出的基址通过
@@ -750,6 +804,9 @@ class BrowserChannel {
   }
 
   deliverMessage(json) {
+    if (json && typeof json === 'object' && 'result' in json) {
+      json.result = rewriteExtensionUrls(json.result, this.origin);
+    }
     this.transmit({ sessionId: this.sessionId, kind: 'message', json });
   }
 
@@ -758,10 +815,14 @@ class BrowserChannel {
   }
 
   deliverHostResult(id, ok, value) {
+    if (ok) value = rewriteExtensionUrls(value, this.origin);
     this.transmit({ kind: 'hostResult', id, ok, ...(ok ? { result: value } : { error: value }) });
   }
 
   deliverHostEvent(envelope) {
+    if (envelope && typeof envelope === 'object' && 'result' in envelope) {
+      envelope.result = rewriteExtensionUrls(envelope.result, this.origin);
+    }
     this.transmit({ kind: 'hostEvent', envelope });
   }
 }
@@ -1202,6 +1263,54 @@ const httpServer = http.createServer(async (req, res) => {
     }
     return;
   }
+  if (url.pathname.startsWith('/_wb/ext/')) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, { Allow: 'GET, HEAD' });
+      res.end('method not allowed');
+      return;
+    }
+    const rest = url.pathname.slice('/_wb/ext/'.length);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) {
+      res.writeHead(404); res.end('not found'); return;
+    }
+    let extId;
+    let relPath;
+    try {
+      extId = decodeURIComponent(rest.slice(0, slash));
+      relPath = decodeURIComponent(rest.slice(slash + 1));
+    } catch {
+      res.writeHead(400); res.end('bad request'); return;
+    }
+    if (!EXT_ID_RE.test(extId) || !relPath || relPath.includes('\0') || relPath.includes('\\')) {
+      res.writeHead(404); res.end('not found'); return;
+    }
+    let served = false;
+    for (const root of EXT_ASSET_ROOTS) {
+      try {
+        const realRoot = await fsp.realpath(path.join(root, extId));
+        const candidate = path.resolve(realRoot, relPath);
+        if (!candidate.startsWith(realRoot + path.sep)) continue;
+        const realFile = await fsp.realpath(candidate);
+        if (!realFile.startsWith(realRoot + path.sep)) continue;
+        const fileStat = await fsp.stat(realFile);
+        if (!fileStat.isFile()) continue;
+        res.writeHead(200, {
+          'Content-Type': MIME_TYPES[path.extname(realFile).toLowerCase()] || 'application/octet-stream',
+          'Content-Length': fileStat.size,
+          'Cache-Control': 'no-cache',
+        });
+        if (req.method === 'HEAD') res.end();
+        else fs.createReadStream(realFile).pipe(res);
+        served = true;
+        break;
+      } catch {}
+    }
+    if (!served) {
+      res.writeHead(404); res.end('not found');
+    }
+    return;
+  }
   if (url.pathname === '/' || url.pathname === '/index.html') {
     try { await serveIndex(res, entryToken); } catch (err) { res.writeHead(500); res.end(String(err)); }
     return;
@@ -1276,6 +1385,17 @@ wsServer.on('connection', (ws, req) => {
   const url = new URL(req.url || '/', `http://localhost`);
   const hostMode = url.searchParams.get('mode') === 'host';
   const client = new BrowserChannel(ws);
+  if (req.headers.origin) {
+    try {
+      const parsedOrigin = new URL(req.headers.origin);
+      if (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:') {
+        client.origin = parsedOrigin.origin;
+      }
+    } catch {}
+  }
+  if (!client.origin && req.headers.host) {
+    client.origin = `http://${req.headers.host}`;
+  }
   if (hostMode) {
     daemonLink.hostClients.add(client);
   } else {
@@ -1326,7 +1446,7 @@ wsServer.on('connection', (ws, req) => {
     }
     if (msg.kind === 'hostInvoke') {
       const inner = msg.channel;
-      const ctx = rewriteWorkspacePaths(msg.context);
+      const ctx = buildHostInvokeContext(rewriteWorkspacePaths(msg.context));
       const args = normalizeWorkspaceArgs(inner, msg.args);
       if (isBridgeNoop(inner)) {
         client.deliverHostResult(msg.id, true, undefined);

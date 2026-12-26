@@ -51,6 +51,72 @@
     } catch (e) {}
   }
 
+  // Some settings pages (e.g. 套餐与积分) render www.workbuddy.cn inside an
+  // iframe.  Mobile/desktop browsers typically block third-party cookies, so
+  // the remote login code is accepted once but the newly issued session cookie
+  // is dropped and the iframe falls back to a QR page that can never complete.
+  // Serve an in-place link instead, opening the same one-time login URL at
+  // top level where first-party cookies work normally.
+  function installBillingIframeWorkaround() {
+    try {
+      const BILLING_RE =
+        /^https:\/\/www\.workbuddy\.cn\/(?:console\/client-login|profile\/credits-usage)(?:[/?#]|$)/;
+      const escapeHtml = (value) =>
+        String(value)
+          .replace(/&/g, '&amp;')
+          .replace(/"/g, '&quot;')
+          .replace(/</g, '&lt;');
+      const buildPlaceholder = (url) =>
+        '<!doctype html><meta charset="utf-8">' +
+        '<style>html,body{height:100%;margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#fff}' +
+        'body{display:flex;align-items:center;justify-content:center}' +
+        '.box{max-width:420px;padding:24px;text-align:center;color:#333}' +
+        '.box p{font-size:14px;line-height:1.7;margin:0 0 16px}' +
+        '.box a{display:inline-block;padding:10px 18px;border-radius:8px;background:#006eff;color:#fff;text-decoration:none;font-size:14px}' +
+        '.box .hint{margin:14px 0 0;color:#888;font-size:12px}</style>' +
+        '<div class="box"><p>套餐与积分页面由 workbuddy.cn 提供，需要登录。由于浏览器会拦截嵌入页面的第三方 Cookie，请在新标签页中打开并登录：</p>' +
+        '<a href="' +
+        escapeHtml(url) +
+        '" target="_blank" rel="noopener noreferrer">在新标签页打开套餐与积分</a>' +
+        '<p class="hint">若页面提示凭证过期，登录页的扫码登录同样可用。</p></div>';
+      const shouldIntercept = (value) =>
+        typeof value === 'string' && BILLING_RE.test(value);
+      const proto = window.HTMLIFrameElement && window.HTMLIFrameElement.prototype;
+      if (!proto) return;
+      const replaceSrc = (frame, url) => {
+        frame.removeAttribute('src');
+        frame.srcdoc = buildPlaceholder(url);
+      };
+      const desc = Object.getOwnPropertyDescriptor(proto, 'src');
+      if (desc && desc.set && desc.configurable) {
+        Object.defineProperty(proto, 'src', {
+          configurable: true,
+          enumerable: desc.enumerable,
+          get: desc.get,
+          set(value) {
+            if (shouldIntercept(value)) {
+              try {
+                replaceSrc(this, value);
+                return;
+              } catch (e) {}
+            }
+            return desc.set.call(this, value);
+          },
+        });
+      }
+      const originalSetAttribute = proto.setAttribute;
+      proto.setAttribute = function patchedSetAttribute(name, value) {
+        if (String(name).toLowerCase() === 'src' && shouldIntercept(value)) {
+          try {
+            replaceSrc(this, value);
+            return;
+          } catch (e) {}
+        }
+        return originalSetAttribute.apply(this, arguments);
+      };
+    } catch (e) {}
+  }
+
   // ---------------------------------------------------------------------------
   // 2. Runtime configuration and small identity helpers
   // ---------------------------------------------------------------------------
@@ -628,7 +694,13 @@
       'workbuddy:local-model:list': () => Promise.resolve([]),
       'workbuddy:local-model:llama-status': () =>
         Promise.resolve({ ready: false, cpu: '', memoryGB: 0, variant: 'cpu', arch: 'x64' }),
-      'workbuddy:local-model:deployment-plan': () => Promise.resolve({}),
+      'workbuddy:local-model:deployment-plan': () =>
+        Promise.resolve({
+          hardwareEligible: false,
+          engine: { variant: 'cpu', ready: false, needsUpdate: false, deployStatus: null },
+          models: [],
+          system: { os: 'linux', arch: 'x64', cpu: '', memoryGB: 0 },
+        }),
       'workbuddy:renderer:getPerformanceMetrics': () => Promise.resolve({}),
       'workbuddy:window:saveFileAs': () => Promise.resolve(false),
       'workbuddy:window:printContent': () => windowControls.printContent(),
@@ -860,7 +932,13 @@
         startLlamaDownload: () => Promise.resolve(),
         deleteLlamaServer: () => Promise.resolve(),
         deleteModel: () => Promise.resolve(),
-        getDeploymentPlan: () => Promise.resolve({}),
+        getDeploymentPlan: () =>
+          Promise.resolve({
+            hardwareEligible: false,
+            engine: { variant: 'cpu', ready: false, needsUpdate: false, deployStatus: null },
+            models: [],
+            system: { os: 'linux', arch: 'x64', cpu: '', memoryGB: 0 },
+          }),
         setEngineKeepAlive: () => Promise.resolve(),
         onPlanUpdate: (handler) => () => {},
       },
@@ -965,6 +1043,8 @@
 
   // Open the host channel early so daemon events are not missed.
   hostBridge.ensureSocket();
+
+  installBillingIframeWorkaround();
 
   // The window controls belong to the Electron frame; inside fnOS iframes
   // they are meaningless, so hide them.

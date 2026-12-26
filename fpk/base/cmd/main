@@ -26,9 +26,16 @@ SERVICE_PORT="${TRIM_SERVICE_PORT:-28471}"
 # gateway 对外监听 SERVICE_PORT；adapter 只监听回环的内部端口（默认 +1）。
 WEB_PORT="${WB_WEB_PORT:-$((SERVICE_PORT + 1))}"
 DESKTOP_PORT="${WB_DESKTOP_PORT:-16080}"
-# MCP OAuth 回调使用的浏览器可达基址（以 /_wb 结尾）；留空则 adapter 使用自己的环回默认值。
-# fnOS 只注入 TRIM_* 变量，没有可靠的自定义环境变量注入方式，可在打包前设置该变量或改这一行。
+# MCP OAuth 回调使用的浏览器可达基址（以 /_wb 结尾）；优先使用显式环境变量。
+# fnOS 只注入 TRIM_* 变量，没有可靠的自定义环境变量注入方式；未显式配置时用本机
+# 局域网 IP + 对外端口（gateway 会把 /_wb/<id>/oauth/callback 放行给 adapter）。
 OAUTH_BASE="${WB_OAUTH_REDIRECT_BASE:-}"
+if [ -z "${OAUTH_BASE}" ]; then
+    _LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    if [ -n "${_LAN_IP}" ]; then
+        OAUTH_BASE="http://${_LAN_IP}:${SERVICE_PORT}/_wb"
+    fi
+fi
 CDP_PORT="${WB_BROWSER_CDP_PORT:-9222}"
 CHROMIUM_BIN="${WB_BROWSER_BIN:-/usr/bin/chromium}"
 
