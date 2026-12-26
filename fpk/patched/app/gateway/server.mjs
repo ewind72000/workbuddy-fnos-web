@@ -6,14 +6,16 @@
  *   /<token>/            → Web 适配器（保留原路径，adapter 自己校验/发 cookie）
  *   /<token>/desktop/    → KasmVNC（只反代回环 web/websocket 端口，并注入 noVNC #path）
  *   /_wb/health          → 网关健康检查（不泄露上游信息）
+ *   /_wb/panel           → 模式状态/切换页（token/cookie 鉴权；按钮只调用 cmd/main set-mode web|desktop）
  *
  * 约束：只反代固定回环上游；不开放代理；WebSocket 与 HTTP 使用同一套 token/Origin 校验。
- * 这里刻意不托管进程；模式切换、锁与状态机由后续 M1 的 cmd/main 负责。
+ * 这里刻意不托管进程；模式切换、锁与状态机由 cmd/main 负责，gateway 只以固定参数调用它。
  */
 import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
-import { timingSafeEqual } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const MODES = new Set(['web', 'desktop']);
@@ -35,6 +37,7 @@ function usage() {
   --mode web|desktop     默认模式（默认 WB_GATEWAY_MODE 或 web）
   --mode-file FILE       若存在则每次请求读取 web|desktop；不存在时用 --mode
   --state-file FILE      模式切换状态文件（mode-state.json）；切换阶段返回 503 切换中页
+  --control-cmd FILE     状态页按钮调用的 cmd/main 绝对路径（只执行 set-mode web|desktop）
   --token-file FILE      访问令牌文件（默认 WB_TOKEN_FILE，其次环境变量 WB_TOKEN）
   --web-target HOST:PORT        Web 上游（默认 WB_GATEWAY_WEB_TARGET 或 127.0.0.1:28472）
   --desktop-target HOST:PORT    桌面上游（默认 WB_GATEWAY_DESKTOP_TARGET 或 127.0.0.1:16080）
@@ -59,6 +62,7 @@ function parseArgs(argv) {
         mode: process.env.WB_GATEWAY_MODE || 'web',
         modeFile: process.env.WB_GATEWAY_MODE_FILE || '',
         stateFile: process.env.WB_GATEWAY_STATE_FILE || '',
+        controlCmd: process.env.WB_GATEWAY_CONTROL_CMD || '',
         tokenFile: process.env.WB_TOKEN_FILE || '',
         webTarget: process.env.WB_GATEWAY_WEB_TARGET || '127.0.0.1:28472',
         desktopTarget: process.env.WB_GATEWAY_DESKTOP_TARGET || '127.0.0.1:16080',
@@ -77,6 +81,7 @@ function parseArgs(argv) {
             case '--mode': args.mode = next(); break;
             case '--mode-file': args.modeFile = next(); break;
             case '--state-file': args.stateFile = next(); break;
+            case '--control-cmd': args.controlCmd = next(); break;
             case '--token-file': args.tokenFile = next(); break;
             case '--web-target': args.webTarget = next(); break;
             case '--desktop-target': args.desktopTarget = next(); break;
@@ -101,6 +106,21 @@ try {
     die(`无法读取令牌文件 ${cfg.tokenFile}: ${err.code || err.message}`);
 }
 if (!TOKEN_RE.test(token)) die('访问令牌缺失或格式错误（8-64 位 A-Z a-z 0-9 _ -）');
+
+// 状态页控制入口：只接受启动时由 cmd/main 传入的可执行文件，稍后仅以固定参数调用。
+let controlCmd = '';
+if (cfg.controlCmd) {
+    try {
+        const real = fs.realpathSync(cfg.controlCmd);
+        const st = fs.statSync(real);
+        if (st.isFile()) controlCmd = real;
+    } catch {
+        controlCmd = '';
+    }
+}
+const panelCsrf = createHmac('sha256', token).update('workbuddy-panel-control-v1').digest('hex');
+let controlJob = null;
+let controlSeq = 0;
 
 function log(message) {
     const line = `${new Date().toISOString()} [gateway] ${message}\n`;
@@ -140,6 +160,214 @@ function currentState() {
         if (err.code !== 'ENOENT') log(`state file unreadable: ${err.code || err.message}`);
         return null;
     }
+}
+
+function panelRoute(pathname) {
+    return pathname === '/_wb/panel' || tokenInPath(pathname) === '_wb/panel';
+}
+
+function controlStatus() {
+    if (!controlJob) return { available: Boolean(controlCmd), running: false };
+    return {
+        available: Boolean(controlCmd),
+        running: controlJob.running,
+        target: controlJob.target,
+        exitCode: controlJob.exitCode,
+        signal: controlJob.signal,
+        message: controlJob.output.slice(-600),
+    };
+}
+
+function startControl(target) {
+    controlSeq += 1;
+    const seq = controlSeq;
+    const job = {
+        seq,
+        target,
+        running: true,
+        exitCode: null,
+        signal: null,
+        output: '',
+        startedAt: Date.now(),
+    };
+    controlJob = job;
+    let child;
+    try {
+        child = spawn(controlCmd, ['set-mode', target], {
+            env: { ...process.env },
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+    } catch (err) {
+        job.running = false;
+        job.output = `spawn failed: ${err.code || err.message}`;
+        return job;
+    }
+    job.pid = child.pid;
+    const append = (chunk) => {
+        job.output = (job.output + chunk.toString('utf8')).slice(-4096);
+    };
+    child.stdout.on('data', append);
+    child.stderr.on('data', append);
+    child.on('error', (err) => {
+        job.running = false;
+        job.exitCode = -1;
+        append(`\nspawn error: ${err.code || err.message}`);
+    });
+    child.on('exit', (code, signal) => {
+        job.running = false;
+        job.exitCode = code;
+        job.signal = signal;
+    });
+    log(`control job #${seq} set-mode ${target} pid=${job.pid}`);
+    return job;
+}
+
+function panelHtml(req, url, state) {
+    const mode = currentMode();
+    const notice = url.searchParams.get('msg') || '';
+    const switching = Boolean(state && state.switching);
+    const job = controlJob;
+    const running = Boolean(job && job.running);
+    const disable = !controlCmd || switching || running ? ' disabled' : '';
+    const refresh = switching || running ? '<meta http-equiv="refresh" content="2">' : '';
+    const control = controlStatus();
+    const jobLine = job
+        ? `<p class="note">控制任务 #${escapeHtml(job.seq)}：目标 <code>${escapeHtml(job.target)}</code>，`
+            + (job.running
+                ? '执行中…'
+                : `已结束（退出码 <code>${escapeHtml(job.exitCode ?? 'null')}</code>${job.signal ? `，信号 <code>${escapeHtml(job.signal)}</code>` : ''}）`)
+            + (job.output ? `<pre>${escapeHtml(job.output)}</pre>` : '')
+            + '</p>'
+        : '';
+    const noticeLine = notice
+        ? `<p class="note">${escapeHtml({ started: `已发起切换到 ${job ? job.target : ''}…`, busy: '已有切换正在进行，请稍候。' }[notice] || notice)}</p>`
+        : '';
+    const stateInfo = state
+        ? `阶段 <code>${escapeHtml(state.phase)}</code>${state.reason ? `，原因 <code>${escapeHtml(state.reason)}</code>` : ''}`
+        : '阶段 <code>ready</code>';
+    const formAction = url.pathname;
+    const csrf = escapeHtml(panelCsrf);
+    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${refresh}<title>WorkBuddy 模式控制</title>
+<style>
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;max-width:760px;margin:8vh auto;padding:0 24px;line-height:1.7;color:#1f2328}
+code{background:#f2f3f5;padding:1px 6px;border-radius:4px}
+.card{border:1px solid #d8dee4;border-radius:10px;padding:16px 20px;margin:14px 0}
+.row{display:flex;gap:12px;flex-wrap:wrap}
+button{font:inherit;padding:8px 16px;border-radius:8px;border:1px solid #1f6feb;background:#1f6feb;color:#fff;cursor:pointer}
+button.current{background:#fff;color:#1f2328;border-color:#d8dee4;cursor:default}
+button:disabled{opacity:.5;cursor:not-allowed}
+a.btn{display:inline-block;padding:8px 16px;border-radius:8px;border:1px solid #d8dee4;color:#1f2328;text-decoration:none}
+.note{color:#57606a;word-break:break-word}
+pre{background:#f6f8fa;padding:8px;border-radius:6px;white-space:pre-wrap;max-height:180px;overflow:auto}
+</style></head><body>
+<h1>WorkBuddy 模式控制</h1>
+<div class="card">
+  <p>当前模式：<strong>${escapeHtml(mode || '无效')}</strong></p>
+  <p>状态：${stateInfo}${switching ? '（切换中，页面将自动刷新）' : ''}</p>
+  ${noticeLine}
+  ${jobLine}
+  <div class="row">
+    <form method="post" action="${escapeHtml(formAction)}">
+      <input type="hidden" name="csrf" value="${csrf}">
+      <input type="hidden" name="mode" value="web">
+      <button type="submit" class="${mode === 'web' ? 'current' : ''}"${disable || (mode === 'web' ? ' disabled' : '')}>切换到 Web 模式</button>
+    </form>
+    <form method="post" action="${escapeHtml(formAction)}">
+      <input type="hidden" name="csrf" value="${csrf}">
+      <input type="hidden" name="mode" value="desktop">
+      <button type="submit" class="${mode === 'desktop' ? 'current' : ''}"${disable || (mode === 'desktop' ? ' disabled' : '')}>切换到桌面模式</button>
+    </form>
+  </div>
+  ${!controlCmd ? '<p class="note">未配置控制入口（--control-cmd），请使用 CLI：<code>cmd/main set-mode web|desktop</code>。切换前须先完成数据迁移。</p>' : ''}
+  ${disable && controlCmd ? '<p class="note">切换进行中或正在切换模式，按钮暂不可用。</p>' : ''}
+</div>
+<div class="card">
+  <p>入口链接：</p>
+  <p><a class="btn" href="/${escapeHtml(token)}/">打开 Web 入口</a> <a class="btn" href="/${escapeHtml(token)}/desktop/">打开桌面入口</a></p>
+</div>
+<p class="note">说明：切换由与 gateway 同用户的 <code>cmd/main set-mode</code> 执行；模式互斥，切换失败会自动回滚。日志见 <code>logs/mode-error.log</code>。</p>
+</body></html>`;
+}
+
+function writePanel(res, html, status = 200, extraHeaders = {}) {
+    const body = Buffer.from(html, 'utf8');
+    res.writeHead(status, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+        ...extraHeaders,
+    });
+    res.end(body);
+}
+
+function readBody(req, limit = 4096) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let size = 0;
+        req.on('data', (chunk) => {
+            size += chunk.length;
+            if (size > limit) {
+                reject(new Error('body too large'));
+                req.destroy();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        req.on('error', reject);
+    });
+}
+
+async function handlePanel(req, res, url) {
+    const auth = isAuthorized(req, url);
+    if (!auth) {
+        writeHtml(res, 401, '需要访问令牌', '请从飞牛桌面的 WorkBuddy 入口打开，或使用带正确令牌的状态页地址。');
+        return;
+    }
+    const headers = tokenInPath(url.pathname) !== null ? { 'Set-Cookie': cookieHeader() } : {};
+    if (req.method === 'GET') {
+        const state = currentState();
+        writePanel(res, panelHtml(req, url, state), 200, headers);
+        return;
+    }
+    if (req.method !== 'POST') {
+        writeText(res, 405, 'method not allowed', { Allow: 'GET, POST' });
+        return;
+    }
+    if (!originAllowed(req)) {
+        writeText(res, 403, 'cross-origin request rejected');
+        return;
+    }
+    let form;
+    try {
+        form = new URLSearchParams(await readBody(req));
+    } catch {
+        writeText(res, 413, 'form body too large');
+        return;
+    }
+    const csrf = form.get('csrf') || '';
+    if (!safeEqual(csrf, panelCsrf)) {
+        writeHtml(res, 403, '无效的操作请求', 'CSRF 校验失败，请刷新状态页后重试。');
+        return;
+    }
+    const target = form.get('mode') || '';
+    if (!MODES.has(target)) {
+        writeText(res, 400, 'mode 只接受 web 或 desktop');
+        return;
+    }
+    const back = url.pathname;
+    if (!controlCmd) {
+        writePanel(res, panelHtml(req, new URL(`${back}?msg=${encodeURIComponent('未配置控制入口，请使用 CLI：cmd/main set-mode ' + target)}`, 'http://localhost'), currentState()), 503, headers);
+        return;
+    }
+    if (controlJob && controlJob.running) {
+        res.writeHead(303, { Location: `${back}?msg=busy`, 'Cache-Control': 'no-store', ...headers });
+        res.end();
+        return;
+    }
+    startControl(target);
+    res.writeHead(303, { Location: `${back}?msg=started`, 'Cache-Control': 'no-store', ...headers });
+    res.end();
 }
 
 function safeEqual(a, b) {
@@ -448,6 +676,7 @@ const server = http.createServer((req, res) => {
             switching,
             reason: state ? state.reason : '',
             upstreamConfigured: true,
+            control: controlStatus(),
         });
         res.writeHead(ready ? 200 : 503, {
             'Content-Type': 'application/json; charset=utf-8',
@@ -458,14 +687,21 @@ const server = http.createServer((req, res) => {
         return;
     }
 
+    if (panelRoute(url.pathname)) {
+        handlePanel(req, res, url).catch((err) => {
+            if (!res.headersSent) writeHtml(res, 500, '状态页错误', '无法处理该请求：' + escapeHtml(err && err.message ? err.message : String(err)));
+        });
+        return;
+    }
+
     const mode = currentMode();
     if (mode === null) {
-        writeHtml(res, 503, '模式文件不可用', '模式配置无效，无法路由请求；请在应用中心重启 WorkBuddy 或查看 <code>logs/mode-error.log</code>。');
+        writeHtml(res, 503, '模式文件不可用', '模式配置无效，无法路由请求；请在应用中心重启 WorkBuddy 或查看 <code>logs/mode-error.log</code>。<br><a href="/' + token + '/_wb/panel">打开模式控制面板</a>');
         return;
     }
     const state = currentState();
     if (state && state.switching) {
-        writeHtml(res, 503, '模式切换中', '正在切换模式，请稍后刷新；当前阶段：<code>' + escapeHtml(state.phase) + '</code>。');
+        writeHtml(res, 503, '模式切换中', '正在切换模式，页面将自动刷新；当前阶段：<code>' + escapeHtml(state.phase) + '</code>。<br><a href="/' + token + '/_wb/panel">打开模式控制面板</a><script>setTimeout(function(){location.reload()},2000)</script>');
         return;
     }
     if (!originAllowed(req)) {
@@ -482,7 +718,7 @@ const server = http.createServer((req, res) => {
     if (mode === 'web') {
         // /<token>/desktop 在 Web 模式下明确不可用，不自动转发。
         if (tokenInPath(url.pathname) !== null && /^desktop(?:\/|$)/.test(tokenInPath(url.pathname))) {
-            writeHtml(res, 503, '当前为 Web 模式', '桌面入口当前不可用。请切换到桌面模式后刷新；Web 入口继续使用 <code>/' + escapeHtml(token) + '/</code>。');
+            writeHtml(res, 503, '当前为 Web 模式', '桌面入口当前不可用。请切换到桌面模式后刷新；Web 入口继续使用 <code>/' + escapeHtml(token) + '/</code>。<br><a href="/' + token + '/_wb/panel">打开模式控制面板</a>');
             return;
         }
         proxyHttp(req, res, cfg.web, req.url || '/', { mode });
@@ -494,7 +730,7 @@ const server = http.createServer((req, res) => {
     if (!desktopRoute) {
         const webEntry = tokenInPath(url.pathname) !== null && !/^desktop(?:\/|$)/.test(tokenInPath(url.pathname));
         if (webEntry) {
-            writeHtml(res, 503, '当前为桌面模式', 'Web 入口当前不可用；请使用桌面入口 <code>/' + escapeHtml(token) + '/desktop/</code>。');
+            writeHtml(res, 503, '当前为桌面模式', 'Web 入口当前不可用；请使用桌面入口 <code>/' + escapeHtml(token) + '/desktop/</code>。<br><a href="/' + token + '/_wb/panel">打开模式控制面板</a>');
             return;
         }
         writeHtml(res, 404, '地址不可用', '请从飞牛桌面的 WorkBuddy 入口打开。');

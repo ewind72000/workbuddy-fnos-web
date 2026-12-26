@@ -54,6 +54,8 @@ TOKEN_PATH="${TRIM_PKGVAR}/etc/token"
 AT_REST_LOGGER_PATH="${WB_AT_REST_LOGGER:-${TRIM_PKGVAR}/etc/at-rest-logger.json}"
 BROWSER_PROFILE_DIR="${TRIM_PKGVAR}/browser-profile"
 DB_PATH="${TRIM_PKGVAR}/.workbuddy/workbuddy.db"
+# 当前脚本的绝对路径：交给 gateway 作状态页控制按钮的唯一可执行入口（不接受网关拼接命令）。
+MAIN_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 
 # 双模式状态文件（M1）
 RUN_DIR="${TRIM_PKGVAR}/run"
@@ -697,6 +699,7 @@ gateway_start() {
         --port "$SERVICE_PORT" --bind 0.0.0.0 --mode web
         --mode-file "$MODE_FILE"
         --state-file "$MODE_STATE_FILE"
+        --control-cmd "$MAIN_SELF"
         --token-file "$TOKEN_PATH"
         --web-target "127.0.0.1:${WEB_PORT}"
         --desktop-target "127.0.0.1:${DESKTOP_PORT}"

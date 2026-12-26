@@ -8,6 +8,15 @@
             "port": "28471",
             "url": "/${wizard_path}",
             "allUsers": true
+        },
+        "workbuddy.desktop": {
+            "title": "WorkBuddy 桌面",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "http",
+            "port": "28471",
+            "url": "/${wizard_path}/desktop/",
+            "allUsers": true
         }
     }
 }

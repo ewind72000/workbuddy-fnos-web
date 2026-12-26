@@ -4,8 +4,8 @@
 
 > 本项目为社区独立实现，与腾讯及其关联公司无关，也未获其赞助或认可，详见 [NOTICE](NOTICE)。
 
-> 截至 2026-12-26，当前代码已实现纯 Web 与 Web + 桌面双模式（M1 状态机与双后端已落地）：以下为规划 / 已实施文档：
-> - [双模式改造方案（Web + 桌面）](docs/dual-mode-plan.md)（M0 PoC 部分验证；M1 已实施并有开发机隔离实测记录；M2–M4 尚未实施）
+> 截至 2026-12-26，当前代码已实现纯 Web 与 Web + 桌面双模式（M1 状态机与双后端、M2 双入口与状态页/切换按钮已落地）：以下为规划 / 已实施文档：
+> - [双模式改造方案（Web + 桌面）](docs/dual-mode-plan.md)（M0 PoC 部分验证；M1、M2 已实施并有开发机隔离实测记录；M3–M4 尚未实施）
 > - [通用数据迁移方案](docs/migration-plan.md)（通用迁移引擎与统一入口已按方案实施）
 
 ## 特点
@@ -35,6 +35,8 @@ fpk/base/                  fnOS 应用包骨架：manifest、cmd/（生命周期
 fpk/patched/app/adapter/   适配层源码：server.mjs、daemon-entry.cjs、shim.js
 scripts/                   构建、部署、迁移、路径重写、回滚、演练脚本、M0 桌面 PoC 启动器（poc-desktop-m0.sh）
 tests/callback-bridge/     MCP OAuth 回调桥与 WebSocket RPC 的自测/探针脚本
+tests/gateway/            gateway 路由/状态页/切换控制（mock 上游与 stub main）自测
+tests/migration/          迁移引擎自测夹具
 ```
 
 ## 依赖
@@ -201,6 +203,14 @@ sudo bash scripts/rollback-workbuddy.sh --restore-rewrite-backup <备份目录> 
 bash tests/migration/selftest_migration.sh
 ```
 
+gateway 自测（隔离临时目录 + mock 上游 + stub `cmd/main`，不需要 WorkBuddy runtime 或真实桌面依赖，不触碰线上数据）：
+
+```bash
+bash tests/gateway/selftest_gateway.sh
+```
+
+覆盖：健康/鉴权、`/token/` 与 `/token/desktop/` 路由、桌面 `#path` 注入与 302/子路径、WebSocket 101、模式切换中/模式文件损坏的 503、状态页 CSRF 与同源校验、`--control-cmd` 调 `set-mode` 成功/失败（exit code 与输出）、无 control-cmd 时的面板降级提示。
+
 M0 桌面 PoC（开发验证，不是生产入口；用官方 Electron 树 + 补丁后的 runtime + KasmVNC 1.5.2 + openbox/fcitx5，全部运行在独立的 `--data-dir` 下）：
 
 ```bash
@@ -210,7 +220,7 @@ scripts/poc-desktop-m0.sh status --data-dir /tmp/workbuddy-m0-data
 scripts/poc-desktop-m0.sh stop --data-dir /tmp/workbuddy-m0-data
 ```
 
-M1 双模式状态机的开发机实测记录（连续切换无残留、陌生端口占用、模式文件损坏、切换中 SIGTERM、桌面失败回 Web、崩溃后自恢复、空库保护、旧进程不被误杀、Web 路由/健康/WS/OAuth 回调 smoke）见 [双模式改造方案 §12](docs/dual-mode-plan.md#12-m1-实施与实测记录2026-12-26)。
+M1 双模式状态机的开发机实测记录（连续切换无残留、陌生端口占用、模式文件损坏、切换中 SIGTERM、桌面失败回 Web、崩溃后自恢复、空库保护、旧进程不被误杀、Web 路由/健康/WS/OAuth 回调 smoke）见 [双模式改造方案 §12](docs/dual-mode-plan.md#12-m1-实施与实测记录2026-12-26)；M2 双入口与状态页/切换按钮见 §13。
 
 ## 已知限制与升级
 
@@ -218,8 +228,8 @@ M1 双模式状态机的开发机实测记录（连续切换无残留、陌生�
 - 运行时补丁按函数名唯一匹配：若新版本改动导致锚点不唯一或缺失，`patch_runtime_server.py` 会显式失败退出（退出码 2），不会静默产出半成品。
 - 部署脚本的 `/vol2/@app*` 路径与 `/var/apps/<app>` 布局仍为默认假设；迁移引擎已支持自动探测旧 home/目标及 `WB_*` 环境变量/参数覆盖。
 - 仅支持 x86_64 且没有 Xvfb 回退路径；跨公网访问建议放在 TLS 反向代理或 VPN 之后，并把 `WB_OAUTH_REDIRECT_BASE` 设为浏览器可达地址。
-- 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径已实现并在开发机隔离目录验证；`ui/config` 双入口与切换按钮、状态页（M2）、KasmVNC/Electron 打包与许可（M3）尚未实施。
-- M0 剩余项（真实账号登录与 VNC 内回调闭环、Web/桌面共享登录态全链路、目标 fnOS 依赖预检、CPU/冷启动耗时与安装体积实测）尚未完成；当前 Web/桌面回归只覆盖路由、健康、WS、OAuth 回调与入口，真实登录与界面内上传未在本次自动化冒烟中执行。
+- 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径、M2 的 `ui/config` 双入口与状态页/切换按钮已实现并在开发机隔离目录验证；fnOS 应用中心里「双入口实际可见」需安装打包后的 fpk 后在目标机确认；KasmVNC/Electron 打包与许可（M3）、GPU 降级与长期运行加固（M4）尚未实施。
+- M0 剩余项（真实账号登录与 VNC 内回调闭环、Web/桌面共享登录态全链路、目标 fnOS 依赖预检、CPU/冷启动耗时与安装体积实测）尚未完成；当前 Web/桌面回归只覆盖路由、健康、WS、OAuth 回调、入口与状态页，真实登录与界面内上传未在自动化冒烟中执行。
 
 ## 安全说明
 

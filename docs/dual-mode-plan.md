@@ -275,7 +275,7 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 |---|---|---|
 | **M0 PoC（部分完成，见 §11）** | 真机以包用户手起 KasmVNC 1.5.2（上述参数）+ openbox/fcitx5（若可用）+ 官方 Electron；验证回环监听、WebSocket/iframe、`resources/app` 复用、OAuth、剪贴板、中文输入、终端/对话框 | 能在 VNC 页面完成一次登录并正常输入；记录资源占用、依赖缺口和体积；失败点明确 |
 | **M1 状态机与双后端** | 实现锁、模式状态文件、stop/start 清理、端口/display 释放、就绪探测与回滚、共享数据硬规则、Web 兼容回归 | 双向切换连续 5 次无残留；中途杀后端可清理；旧版/陌生进程不被误杀；空库保护仍生效 |
-| **M2 入口与界面** | `ui/config` 双入口、gateway 状态/切换页、可选最小权限 supervisor、切换中错误页 | 两个入口在 fnOS 实际可见；按钮切换与失败回滚可用；无任意命令执行面 |
+| **M2 入口与界面（已实现，见 §13；fnOS 双入口可见性待目标机安装确认）** | `ui/config` 双入口、gateway 状态/切换页、可选最小权限 supervisor、切换中错误页 | 两个入口在 fnOS 实际可见；按钮切换与失败回滚可用；无任意命令执行面 |
 | **M3 构建与许可** | build-fpk 参数化、双树打包、KasmVNC 校验、许可、CI、文档、`deps.lock.json` | 干净环境按文档一键构建；`--no-desktop` 可用；仓库无第三方二进制 |
 | **M4 加固** | GPU 降级、无输入法/窗口管理预检、日志/状态、卸载清理、安全复核、长期运行 | 验收清单通过；剩余限制写入文档 |
 
@@ -295,15 +295,16 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 
 ## 10. 下一步
 
-1. M1 生命周期、状态机与 gateway 子路径已完成（2026-12-26，见 §12）；下一步进入 M2：`ui/config` 双入口、gateway 状态/切换页与切换按钮、可选最小权限 supervisor。
-2. 补齐 M0 收尾：真实账号登录与 VNC 内回调闭环、Web/桌面共享登录态全链路验证、目标机依赖预检、记录 CPU/冷启动耗时与打包体积。
+1. M1 生命周期、状态机与 gateway 子路径已完成（2026-12-26，见 §12）；M2 的 `ui/config` 双入口、gateway 状态/切换页与切换按钮已完成（见 §13）。未采用 root supervisor：gateway 与 `cmd/main` 同为包用户，面板经 `--control-cmd` 以固定参数 `set-mode web|desktop` 调用 `cmd/main`；若后续需要跨用户控制，再引入只接受枚举的 Unix socket。
+2. 补齐 M0 收尾：真实账号登录与 VNC 内回调闭环、Web/桌面共享登录态全链路验证、目标机依赖预检、记录 CPU/冷启动耗时与打包体积；在目标 fnOS 安装后确认应用中心双入口可见。
+3. 下一步：M0 剩余项 → M3（打包/许可）→ M4（加固）。
 
 ## 11. M0 PoC 实测记录（2026-12-26）
 
 - 脚本：`scripts/poc-desktop-m0.sh`（`up` / `status` / `stop`，非 root；全部运行文件隔离在 `--data-dir`；按 PID + starttime 精确停止）。
 - 环境：当前开发机 `fn-deepseek-harness` 用户，官方 `/opt/WorkBuddy`（5.11.8）树 + 补丁后 `runtime` + KasmVNC 1.5.2 解包（`/tmp/kasm152-extract`）+ openbox + fcitx5 + 系统 DBus 会话。
 - 通过项：KasmVNC 只监听 `127.0.0.1` 的 websocket/HTTP 端口；无 X-Frame-Options，iframe 可加载；临时前缀代理 + `#path` 片段可用；Electron 双软链资源复用（缺 `app.asar.unpacked` 软链会报 product.json 缺失）；不需 `--no-sandbox`（非 root，官方 chrome-sandbox 4755）；中文输入法（XTest 输入 `中文 `）；KasmVNC 1.5.2 自定义二进制剪贴板 type 180 双向同步；CDP remote resize `900x556 → 1150x760`；`workbuddy://` wrapper 回调被 primary Electron 识别为 OAuth return。
-- 未完成项：真实账号登录与 VNC 内浏览器回调闭环；Web/桌面共享登录态；正式 gateway token 子路径；`ui/config` 双入口（尚未实现）；目标 fnOS 应用中心包用户的依赖预检；CPU/冷启动耗时；打包与体积实测。
+- 未完成项：真实账号登录与 VNC 内浏览器回调闭环；Web/桌面共享登录态；目标 fnOS 应用中心包用户的依赖预检；CPU/冷启动耗时；打包与体积实测。（正式 gateway token 子路径已于 M1 完成，`ui/config` 双入口已于 M2 完成。）
 
 ## 12. M1 实施与实测记录（2026-12-26）
 
@@ -331,3 +332,24 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 - Web 模式可能在 `home/.workbuddy` 生成真实目录；Web/桌面启动前统一合并缺失项到 `$TRIM_PKGVAR/.workbuddy`（canonical 优先）并替换为软链，避免第二份 profile。
 
 遗留（转入后续阶段）：真实账号登录/上传等交互式 Web 回归与 Web/桌面共享登录态全链路（M0 收尾）；`ui/config` 双入口与状态页按钮（M2）；打包/许可（M3）；目标 fnOS 依赖与资源实测（M0/M4）。
+
+
+## 13. M2 实施与实测记录（2026-12-26）
+
+实现位置：
+- `fpk/base/app/ui/config` 增加 `workbuddy.desktop` 入口：`url` 为 `/<wizard_path>/desktop/`，其余字段与 Web 入口一致（iframe、28471、`allUsers=true`）。需要安装后由 fnOS 应用中心渲染确认双入口实际可见。
+- `fpk/patched/app/gateway/server.mjs`：新增 `/_wb/panel` 状态/切换页与 `--control-cmd FILE`（或环境变量 `WB_GATEWAY_CONTROL_CMD`）；`fpk/base/cmd/main` 启动 gateway 时传入 `--control-cmd "$MAIN_SELF"`（`readlink -f` 解析后的自身路径）。
+  - 面板：展示当前模式、阶段、最近原因、控制任务输出；Web/桌面切换按钮（无 `control-cmd`、切换中或任务运行中禁用，并给出 CLI 命令提示）；CSRF 为 `HMAC-SHA256(token, "workbuddy-panel-control-v1")`，POST 同时校验同源 Origin、csrf 与 mode 枚举；鉴权沿用 token 路径或 HttpOnly cookie，token 路径请求下发 cookie。
+  - 控制：`spawn(controlCmd, ["set-mode", target])`，无 shell、无可变参数；仅记录 stdout/stderr 末尾片段与退出码，用作面板展示；`/status` 增加 `control` 字段（available/running/target/exitCode/signal/message）。
+  - 错误页（模式文件不可用、切换中、当前模式非目标入口 503）均附面板链接；切换中页面自动刷新。
+  - 安全边界：gateway 与 `cmd/main` 同为包用户，`controlCmd` 必须是启动时 `realpath` 校验过的普通文件；不引入 root supervisor；无任意命令/路径拼接执行面。
+- `tests/gateway/selftest_gateway.sh`：隔离临时目录 + 回环随机端口 + mock Web/桌面上游 + stub `control-cmd`，8 组断言。
+
+| 场景 | 结果 |
+|---|---|
+| gateway mock 自测（`bash tests/gateway/selftest_gateway.sh`） | 8 组全部通过（约 1.5s）：health/auth/路由、status/panel 鉴权、CSRF/POST 校验与按钮切 desktop、桌面路由/`#path` 注入/302/子路径、控制失败 exit 7 且模式不变、切回 Web 后 WS 101、切换中与模式文件损坏 503、无 control-cmd 时 CLI 提示 |
+| 真实 `cmd/main` + gateway 面板切换 | 在 `/tmp/wb-gwtest` 隔离目录：`GET /<token>/_wb/panel` 200 且含 CSRF 与 Set-Cookie；`POST mode=desktop` → 303；约 1s 进入 `phase=ready`、`control.exitCode=0`、`/$TOKEN/` 503 桌面指引、`/$TOKEN/desktop/` 200 注入 `desktop/websockify` |
+| 面板切换失败回滚 | 占用 9222/46080 后经面板切 desktop：立即返回（约 1s）`control.exitCode=1`、message「目标模式 desktop 预检失败；当前 web 模式保持不变」，`etc/mode` 仍为 web，health 正常；web→desktop→web 已双向往返 |
+| 语法检查 | `bash -n fpk/base/cmd/main`、`node --check fpk/patched/app/gateway/server.mjs`、`bash -n tests/gateway/selftest_gateway.sh` 通过 |
+
+遗留（M2 验收相关）：在目标 fnOS 安装打包后的 fpk 后确认应用中心双入口实际可见（本机未做真机安装/界面截图）。M0 收尾与 M3/M4 见 §10、§11。
