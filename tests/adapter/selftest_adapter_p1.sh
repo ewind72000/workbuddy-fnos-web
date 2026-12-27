@@ -28,6 +28,7 @@ for needle in \
     grep -q "$needle" "$ADAPTER/server.mjs" || fail "LOCAL_REQUESTS 缺少 $needle"
 done
 grep -q "installCoverUrlBridge" "$ADAPTER/shim.js" || fail "shim 缺少 installCoverUrlBridge"
+grep -q "tokenPrefix}/_wb/ext/" "$ADAPTER/server.mjs" || fail "扩展资源 URL 未带 token 路径"
 grep -q "wb-cover://cover/?u=" "$ADAPTER/shim.js" || fail "shim 缺少 wb-cover 还原"
 
 PATCHER="$ROOT/scripts/patch_runtime_outbound.py"

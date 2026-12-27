@@ -90,7 +90,11 @@ function rewriteExtensionUrls(value, origin) {
   if (!origin) return value;
   if (typeof value === 'string') {
     if (!value.includes('wb-extension://')) return value;
-    return value.replace(EXT_URL_RE, (_match, id, rest) => `${origin}/_wb/ext/${id}${rest || ''}`);
+    // 浏览器侧有些扩展资源请求（例如 <img crossorigin>）不带 cookie，因此把门禁
+    // token 一并放进路径：gateway 用 token 路径校验，adapter 见到首段 token 后
+    // 会剥离它再按 /_wb/ext/<id>/... 提供文件。
+    const tokenPrefix = AUTH_TOKEN ? `/${AUTH_TOKEN}` : '';
+    return value.replace(EXT_URL_RE, (_match, id, rest) => `${origin}${tokenPrefix}/_wb/ext/${id}${rest || ''}`);
   }
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) {
