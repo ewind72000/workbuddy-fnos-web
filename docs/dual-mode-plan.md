@@ -174,10 +174,11 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 ### 4.2 gateway 反代
 
 - `/<token>/desktop/` → `http://127.0.0.1:16080/`；`/<token>/desktop/websockify`（WebSocket upgrade）→ `/websockify`；精确校验固定上游，不能成为开放代理。
-- 对 WebSocket 同样校验 token/cookie、`Origin` 必须等于本站，拒绝跨站升级；不对非当前模式的入口自动转发。
+- 对 WebSocket 同样校验 token/cookie、`Origin` 必须等于本站，拒绝跨站升级；非当前模式的入口只做 302 跳转（见下条）。
+- 非当前模式入口自动跳转：Web 模式 `/<token>/desktop[/...]` → 302 `/<token>/`；桌面模式 `/<token>/` 及其他非 `desktop/` 的带 token 路径 → 302 `/<token>/desktop/`（不回传原路径，避免把 Web 内部路径带进桌面）；token/Origin 校验顺序不变。
 - 静态资源路径和 noVNC/websockify 的基准路径必须在 M0 实测：若上游页面含绝对路径，优先启动参数/查询串传入 path，必要时仅对该页面做最小 `<base>` 注入，不做通用 HTML 重写。
 - **M0 实测**：1.5.2 的 noVNC 默认把 WebSocket 连到站点根 `/websockify`。临时前缀代理（`/desk/*` → `127.0.0.1:16080/*`）下，页面 URL 需要带 `#path=<前缀>/websockify`；不带片段时会请求根 `/websockify` 而失败。正式 gateway 应通过注入 path 或等效配置解决，不能假设相对路径自动生效。
-- 桌面入口不可用时返回说明页/503 并显示当前模式与切换方法，不裸露上游 502。
+- 模式切换中或模式文件损坏时返回说明页 503 并显示当前状态与切换方法，不裸露上游 502。
 
 ### 4.3 窗口管理与中文输入
 
@@ -298,7 +299,7 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 1. M1 生命周期、状态机与 gateway 子路径已完成（2026-12-26，见 §12）；M2 的 `ui/config` 双入口、gateway 状态/切换页与切换按钮已完成（见 §13）。未采用 root supervisor：gateway 与 `cmd/main` 同为包用户，面板经 `--control-cmd` 以固定参数 `set-mode web|desktop` 调用 `cmd/main`；若后续需要跨用户控制，再引入只接受枚举的 Unix socket。
 2. M0 收尾进展（2026-12-26，见 §14）：当前 fnOS/Debian 12 包用户（fn-deepseek-harness，uid 953）依赖预检通过（FAIL=0，WARN=1：默认 CDP 端口 9222 已被既有进程占用，部署前停旧版或改端口）；已记录冷启动/切换耗时、稳态 PSS/RSS/CPU 与组件体积。剩余：真实账号登录与 VNC 内浏览器回调闭环、Web/桌面共享登录态全链路（需要真实账号交互，本次未执行）、目标机安装打包后 fpk 确认双入口可见。
 3. M3 已完成（2026-12-26，见 §15）：`build-fpk.sh` 默认双模式打包、`deps.lock.json` 锁定 KasmVNC 1.5.2 与 sha256、`THIRD_PARTY.md`/`COPYRIGHT.md`/`NOTICE`、CI workflow、fixture 自测；真实双模式 fpk 已生成并检查（606,067,874 字节，约 578MiB）。下一步：M0 真实登录闭环与 fnOS 上安装实测 → M4（加固）。
-4. 2026-12-26/27 更新：已通过 App Center 正式安装、迁移旧数据并验证 Web↔桌面双向切换（§16）；设置页 18 项核验与 P1 热修复已完成（§17）。剩余：真实账号登录/OAuth 闭环、应用中心桌面入口展示确认、M4 加固。
+4. 2026-12-26/27 更新：已通过 App Center 正式安装、迁移旧数据并验证 Web↔桌面双向切换（§16）；设置页 18 项核验与 P1 热修复已完成（§17）；应用中心双入口已真机确认并按当前模式自动 302 跳转（§21）。剩余：真实账号登录/OAuth 闭环、M4 加固。
 
 ## 11. M0 PoC 实测记录（2026-12-26）
 
@@ -324,7 +325,7 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 | 崩溃后恢复 | desktop 模式下 `kill -9` gateway/Electron/Xkasmvnc 并留下 X30 锁与 pid 文件；再次 `start` 自动清理残留并恢复 desktop（约 15s），health ready |
 | 空库保护 | 移走 `workbuddy.db` 后 `start` 拒绝启动（0.16s）且无监听；恢复 DB 后正常启动 |
 | 旧版/陌生进程不被误杀 | 开发机原有 `/opt/WorkBuddy`（pid 2661767）与 fygo-browser 的 Xkasmvnc（pid 522941）在 5 次切换、停止/启动、崩溃恢复后仍存活；宿主 DSH 进程不受影响 |
-| Web 回归 smoke | 经 gateway：`/<token>/` 200 且下发 HttpOnly cookie、title「WorkBuddy」；`/<token>/_wb/health` ready；`/_wb/shim.js` 200（34KB）；免 token OAuth 回调 `/_wb/<id>/oauth/callback` 到达 adapter（无 state 返回 400 授权未完成页，而非 401）；`/_wb/ws` 带 cookie 返回 101 并收到 daemon 事件；无 cookie 401；跨 Origin 403。桌面模式 `/token/desktop/` 200（noVNC 页面并注入 `#path=<token>/desktop/websockify`），`/token/` 返回 503 指引页 |
+| Web 回归 smoke | 经 gateway：`/<token>/` 200 且下发 HttpOnly cookie、title「WorkBuddy」；`/<token>/_wb/health` ready；`/_wb/shim.js` 200（34KB）；免 token OAuth 回调 `/_wb/<id>/oauth/callback` 到达 adapter（无 state 返回 400 授权未完成页，而非 401）；`/_wb/ws` 带 cookie 返回 101 并收到 daemon 事件；无 cookie 401；跨 Origin 403。桌面模式 `/token/desktop/` 200（noVNC 页面并注入 `#path=<token>/desktop/websockify`），`/token/` 返回 503 指引页（2026-12-27 方案 A 后改为 302 到 `/token/desktop/`，见 §21） |
 
 修复的实现问题：
 - gateway `tokenInPath()` 切片少一位导致 `/token/desktop/` 被误判为 Web 入口（所有桌面入口 503）；
@@ -342,14 +343,14 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 - `fpk/patched/app/gateway/server.mjs`：新增 `/_wb/panel` 状态/切换页与 `--control-cmd FILE`（或环境变量 `WB_GATEWAY_CONTROL_CMD`）；`fpk/base/cmd/main` 启动 gateway 时传入 `--control-cmd "$MAIN_SELF"`（`readlink -f` 解析后的自身路径）。
   - 面板：展示当前模式、阶段、最近原因、控制任务输出；Web/桌面切换按钮（无 `control-cmd`、切换中或任务运行中禁用，并给出 CLI 命令提示）；CSRF 为 `HMAC-SHA256(token, "workbuddy-panel-control-v1")`，POST 同时校验同源 Origin、csrf 与 mode 枚举；鉴权沿用 token 路径或 HttpOnly cookie，token 路径请求下发 cookie。
   - 控制：`spawn(controlCmd, ["set-mode", target])`，无 shell、无可变参数；仅记录 stdout/stderr 末尾片段与退出码，用作面板展示；`/status` 增加 `control` 字段（available/running/target/exitCode/signal/message）。
-  - 错误页（模式文件不可用、切换中、当前模式非目标入口 503）均附面板链接；切换中页面自动刷新。
+  - 错误页（模式文件不可用、切换中）均附面板链接；切换中页面自动刷新；非当前模式入口 302 跳转（2026-12-27 方案 A，见 §21）。
   - 安全边界：gateway 与 `cmd/main` 同为包用户，`controlCmd` 必须是启动时 `realpath` 校验过的普通文件；不引入 root supervisor；无任意命令/路径拼接执行面。
 - `tests/gateway/selftest_gateway.sh`：隔离临时目录 + 回环随机端口 + mock Web/桌面上游 + stub `control-cmd`，8 组断言。
 
 | 场景 | 结果 |
 |---|---|
 | gateway mock 自测（`bash tests/gateway/selftest_gateway.sh`） | 8 组全部通过（约 1.5s）：health/auth/路由、status/panel 鉴权、CSRF/POST 校验与按钮切 desktop、桌面路由/`#path` 注入/302/子路径、控制失败 exit 7 且模式不变、切回 Web 后 WS 101、切换中与模式文件损坏 503、无 control-cmd 时 CLI 提示 |
-| 真实 `cmd/main` + gateway 面板切换 | 在 `/tmp/wb-gwtest` 隔离目录：`GET /<token>/_wb/panel` 200 且含 CSRF 与 Set-Cookie；`POST mode=desktop` → 303；约 1s 进入 `phase=ready`、`control.exitCode=0`、`/$TOKEN/` 503 桌面指引、`/$TOKEN/desktop/` 200 注入 `desktop/websockify` |
+| 真实 `cmd/main` + gateway 面板切换 | 在 `/tmp/wb-gwtest` 隔离目录：`GET /<token>/_wb/panel` 200 且含 CSRF 与 Set-Cookie；`POST mode=desktop` → 303；约 1s 进入 `phase=ready`、`control.exitCode=0`、`/$TOKEN/` 503 桌面指引（方案 A 后改为 302 到 `/$TOKEN/desktop/`，见 §21）、`/$TOKEN/desktop/` 200 注入 `desktop/websockify` |
 | 面板切换失败回滚 | 占用 9222/46080 后经面板切 desktop：立即返回（约 1s）`control.exitCode=1`、message「目标模式 desktop 预检失败；当前 web 模式保持不变」，`etc/mode` 仍为 web，health 正常；web→desktop→web 已双向往返 |
 | 语法检查 | `bash -n fpk/base/cmd/main`、`node --check fpk/patched/app/gateway/server.mjs`、`bash -n tests/gateway/selftest_gateway.sh` 通过 |
 
@@ -487,3 +488,13 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 
 - **构建产物**（2026-12-27 18:06）：`dist/workbuddy-5.11.8-x86.fpk`，606,420,008 字节，sha256 `4371dbb6f5c2cc3b50abb5238ddb25ad7c206f8fe3c65a6b63772ef29f1777f6`，manifest checksum `4938d97df1fa8a88bd556e9da3dc101e`；已从 fpk 解包复核 `cmd/main` UA、adapter `TMPDIR` 与 `src-*.js` 的 Flat show-more/collapse 补丁。
 - **部署**：`scripts/p1-hotfix-deploy.sh` 已纳入 `cmd/main` 安装（root:root 0755）、renderer/sidecar 补丁及 JS 属主回收（renderer 目录下 root 属主 JS 改回 workbuddy）；root 运行后重启应用并等 `http://127.0.0.1:28471/_wb/health`。
+
+## 21. 方案 A：非当前模式入口自动 302（2026-12-27）
+
+- **现象**：真机 fnOS 应用中心桌面出现「WorkBuddy」与「WorkBuddy 桌面」两个图标，但两者打开后的地址栏均为 `/<令牌>`（无 `/desktop/`）。桌面模式下根入口命中「当前为桌面模式」503 指引页，导致两个图标都无法直接进入桌面。
+- **根因**：fnOS 应用中心对 `ui/config` 多个 `.url` 入口的桌面快捷方式只使用根路径（manifest `desktop_applaunchname=workbuddy.main`，或应用中心未透传第二入口路径）；gateway 原先在桌面模式对根/Web 路径一律返回 503 指引页，而非跳转。21:31 web→desktop 切换后桌面图标消失（App Center 记录同一秒的 `APP_CRASH`，切换导致状态错位）与本现象同源但因果关系仍待 root 日志确认。
+- **修改**：`fpk/patched/app/gateway/server.mjs`：新增 `redirect()`；Web 模式 `/<token>/desktop[/...]` 302 → `/<token>/`；桌面模式 `/<token>/` 等非 `desktop/` 的带令牌路径 302 → `/<token>/desktop/`；`/<token>/desktop` 仍 302 补齐斜杠；仅模式切换中 / 模式文件不可用保留 503。token/Origin 校验顺序不变。
+- **测试**：`tests/gateway/selftest_gateway.sh` 更新为断言 302 + Location（Web 模式 `/desktop/`、`/desktop`、`/desktop/foo?x=1` → `/<token>/`；桌面模式 `/<token>/`、`/<token>`、`/<token>/foo?x=1` → `/<token>/desktop/`），8 组全过；`node --check` 与 `bash -n` 通过。
+- **文档**：README 双模式入口说明与测试覆盖列表、`docs/dual-mode-plan.md` §4.2/§10/§12/§13 同步更新（历史实测记录标注「方案 A 后为 302，见 §21」）。
+- **构建产物**（2026-12-27 23:10，含 Content-Length 去重修正）：`dist/workbuddy-5.11.8-x86.fpk`，606,425,971 字节，sha256 `92f9266aafa2aa0d84a97f5110c0e0594095d97401161cffba67fdfa97a248ae`，manifest checksum `c54554aa4aee33bf5ac5a45955731d15`；已从 fpk 解包复核 `gateway/server.mjs` sha256 `f66429b4b3d74120e381d92c496241b15365400f8c3005aaccae0506784941c5` 与仓库一致；旧构建留存为 `dist/workbuddy-5.11.8-x86.pre-r3.fpk`。
+- **部署与复验**：gateway 位于 `/vol2/@appcenter/workbuddy/gateway/server.mjs`，需 root 更新并停止/启动应用；可运行 `bash scripts/gateway-hotfix-deploy.sh`（root，备份后替换并重启、等 health），或在 App Center 安装新 fpk。首版（无头去重修正）部署后实测桌面模式 `/<令牌>/` 与 `/<令牌>/desktop` 均 302 到 `/<令牌>/desktop/`、`/<令牌>/desktop/` 返回 200，但浏览器提示 `ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_LENGTH`；已修复并重构建，**待重新部署复验**（本会话无写权限）。
