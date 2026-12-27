@@ -5,6 +5,9 @@
 2) ima 扩展 fallback grant 失效后 renderer 仍缓存旧 token 的问题；
 3) 普通浏览器里 lexiang 页面误走 <webview> 分支导致空白的问题；
 4) 侧边栏分组（新版 Flat 视图）里定时任务分组「查看更多」无反应的问题。
+5) 普通浏览器里 lexiang 授权页（AuthGuide）创建 Electron <webview> 导致
+   点击「立即前往授权」后主区域空白的问题：Web 适配层（window.__wbWebAdapter）
+   下改用 iframe，Electron 桌面模式仍保持 <webview>。
 
 WorkBuddy 资料库应用（library remote）会在后台预载已连接连接器对应的扩展，
 其中一个按钮是被渲染为隐藏 <wb-extension> 的 ima。该隐藏挂载点位于
@@ -63,6 +66,15 @@ LEXIANG_PATCH = (
     "!e&&t&&!window.__wbWebAdapter&&l(M(t))"
 )
 LEXIANG_MARK = "!window.__wbWebAdapter&&l(M(t))"
+AUTH_ANCHOR = (
+    "let t=document.createElement(`webview`);return t.setAttribute(`src`,s),"
+    "t.className=`lexiang-auth-webview`,e.appendChild(t)"
+)
+AUTH_PATCH = (
+    "let t=document.createElement(window.__wbWebAdapter?`iframe`:`webview`);"
+    "return t.setAttribute(`src`,s),t.className=`lexiang-auth-webview`,e.appendChild(t)"
+)
+AUTH_MARK = "createElement(window.__wbWebAdapter?`iframe`:`webview`)"
 FLAT_SHOWMORE_ANCHOR = (
     "St=(0,Q.useCallback)((e,n)=>{if(ut.current.has(e)){mt(r=>{let i=r[e]??3"
 )
@@ -136,6 +148,20 @@ def find_flat_asset(assets: Path):
     return matches[0][0], matches[0][1], None
 
 
+def find_auth_asset(assets: Path):
+    matches = []
+    for path in sorted(assets.glob("auth-*.js")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if AUTH_ANCHOR in text or AUTH_MARK in text:
+            matches.append((path, text))
+    if len(matches) != 1:
+        return None, None, f"auth_chunks={[p.name for p, _ in matches]}"
+    return matches[0][0], matches[0][1], None
+
+
 def write_with_backup(path: Path, data: bytes):
     backup = path.with_suffix(path.suffix + ".wb-orig")
     if not backup.exists():
@@ -176,8 +202,13 @@ def main(argv):
     flat_show_patched = FLAT_MARK_SHOW in flat_src
     flat_collapse_patched = FLAT_MARK_COLLAPSE in flat_src
     flat_patched = flat_show_patched and flat_collapse_patched
-    if host_patched and router_patched and lexiang_patched and flat_patched:
-        print(f"already patched: {host_path}, {lexiang_path}, {flat_path}")
+    auth_path, auth_src, err = find_auth_asset(assets)
+    if err:
+        print(err, file=sys.stderr)
+        return 2
+    auth_patched = AUTH_MARK in auth_src
+    if host_patched and router_patched and lexiang_patched and flat_patched and auth_patched:
+        print(f"already patched: {host_path}, {lexiang_path}, {flat_path}, {auth_path}")
         return 0
 
     host_out = host_src
@@ -231,6 +262,13 @@ def main(argv):
             return 2
         flat_out = flat_out.replace(anchor, patch, 1)
 
+    auth_out = auth_src
+    if not auth_patched:
+        if auth_src.count(AUTH_ANCHOR) != 1:
+            print(f"anchor_count(auth)={auth_src.count(AUTH_ANCHOR)} in {auth_path}", file=sys.stderr)
+            return 2
+        auth_out = auth_src.replace(AUTH_ANCHOR, AUTH_PATCH, 1)
+
     try:
         if host_out != host_src:
             backup = write_with_backup(host_path, host_out.encode("utf-8"))
@@ -246,6 +284,11 @@ def main(argv):
             backup = write_with_backup(flat_path, flat_out.encode("utf-8"))
             print(f"patched {flat_path}: bytes {len(flat_src)} -> {len(flat_out)}")
             print("sha256", hashlib.sha256(flat_out.encode("utf-8")).hexdigest())
+            print(f"backup {backup}")
+        if not auth_patched:
+            backup = write_with_backup(auth_path, auth_out.encode("utf-8"))
+            print(f"patched {auth_path}: bytes {len(auth_src)} -> {len(auth_out)}")
+            print("sha256", hashlib.sha256(auth_out.encode("utf-8")).hexdigest())
             print(f"backup {backup}")
     except OSError as exc:
         print(f"cannot write renderer assets: {exc}", file=sys.stderr)

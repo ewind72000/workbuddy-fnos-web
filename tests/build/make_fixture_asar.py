@@ -13,6 +13,25 @@ FILES = {
         b"function createExtensionFederationHost(e){"
         b"class ExtensionErrorBoundary extends e.Component{}"
         b"return a(_.component,d??{})}\n"
+        b"let d=g.get(e);if(d){if(d.until>o()){if(!methodsSupport(d.allowedMethods,e,t))"
+        b"throw new f(c.METHOD_UNKNOWN,`Extension Local RPC method is unavailable: ${e}/${t}`);"
+        b"return s?.(),checkDemand(),invokeHostFallback(e,t,r,d.fallbackToken,d.fallbackResultVersion,"
+        b"void 0,n(l?.diagnostics))}g.delete(e)}\n"
+    ),
+    "renderer/assets/lexiang-fixture.js": (
+        b"let t=(await r.getProductConfiguration?.())?.privateHost?.lexiangHost;"
+        b"!e&&t&&l(M(t))\n"
+    ),
+    "renderer/assets/auth-fixture.js": (
+        b"(0,g.useEffect)(()=>{let e=c.current;if(!e||!u||!s)return;"
+        b"let t=document.createElement(`webview`);return t.setAttribute(`src`,s),"
+        b"t.className=`lexiang-auth-webview`,e.appendChild(t),"
+        b"()=>{t.parentNode===e&&e.removeChild(t)}},[u,s])\n"
+    ),
+    "renderer/assets/src-fixture.js": (
+        b"St=(0,Q.useCallback)((e,n)=>{if(ut.current.has(e)){mt(r=>{let i=r[e]??3,a=nextVisibleCount(i,n,3);"
+        b"return i===a?r:{...r,[e]:a}});return}gt(r=>{\n"
+        b"for(let n of e)ut.current.has(n)||r[n]===void 0||(delete r[n],persistGroupVisibleCount(n,5),i=!0)\n"
     ),
     "preload/index.js": b"// fixture preload\n",
     "main/daemon-app-server-entry.js": b"// fixture daemon entry\n",

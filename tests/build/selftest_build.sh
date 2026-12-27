@@ -110,6 +110,8 @@ grep -q 's=Math.min(1e6,e)' "$A/runtime/node_modules/@genie/agent-harness/lib/se
     || fail "runtime agent-harness outbound 节点上限补丁未应用"
 grep -q '__wbEnsureExtensionRouter' "$A/runtime/renderer/assets/renderer-fixture.js" \
     || fail "runtime renderer 隐藏 keep-alive 路由补丁未应用"
+grep -q 'createElement(window.__wbWebAdapter?`iframe`:`webview`)' "$A/runtime/renderer/assets/auth-fixture.js" \
+    || fail "runtime renderer 乐享授权页 iframe 补丁未应用"
 tar -tzf "$out1" > "$TMP/list1.txt"
 grep -qx 'manifest' "$TMP/list1.txt" || fail "fpk 缺少 manifest"
 grep -qx 'app/runtime/main/server.js' "$TMP/list1.txt" || fail "fpk 缺少 runtime"

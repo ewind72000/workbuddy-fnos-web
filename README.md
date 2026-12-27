@@ -264,6 +264,7 @@ bash scripts/preflight-desktop-deps.sh \
 - 部署脚本的 `/vol2/@app*` 路径与 `/var/apps/<app>` 布局仍为默认假设；迁移引擎已支持自动探测旧 home/目标及 `WB_*` 环境变量/参数覆盖。
 - 仅支持 x86_64 且没有 Xvfb 回退路径；跨公网访问建议放在 TLS 反向代理或 VPN 之后，并把 `WB_OAUTH_REDIRECT_BASE` 设为浏览器可达地址。
 - 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径、M2 的 `ui/config` 双入口与状态页/切换按钮、M3 的双模式打包/依赖锁定/许可/CI 已实现并在开发机隔离环境验证；真机 fnOS 已完成 App Center 安装、数据迁移与 Web ↔ 桌面双向热切换实测（见 `docs/dual-mode-plan.md` §16）；P1 设置页热修复（`LOCAL_REQUESTS` 桌面默认应答、`wb-cover://` 还原、agent-harness 出站节点上限）见 §17；fnOS 应用中心真机确认出现「WorkBuddy」「WorkBuddy 桌面」两个图标且两者均指向根入口，gateway 已按当前模式自动 302 跳转（见 §21）；GPU 降级与长期运行加固（M4）尚未实施。
+- Web 模式「发现」页的两个知识库连接器：乐享知识库授权页在 Web 适配层改用 `<iframe>`（桌面 Electron 保持 `<webview>`，见 §22）；ima 在普通浏览器（非 WorkBuddy UA）只能使用 ima 自身登录（点击面板「立即登录」扫码），无法由 WorkBuddy 账号免登。
 - M0 收尾已完成依赖预检与冷启动/切换耗时、稳态内存/CPU、组件体积实测（见 §14），M3 已完成双模式 fpk 体积实测（见 §15）；真实账号登录与 VNC 内 OAuth 回调闭环、Web/桌面共享登录态全链路仍未完成（需真实账号交互）；套餐与积分入口当前为提示新标签打开官方页面的降级方案；当前 Web/桌面自动化回归覆盖路由、健康、WS、OAuth 回调、入口与状态页，真实登录与界面内上传未在自动化冒烟中执行。
 
 ## 安全说明

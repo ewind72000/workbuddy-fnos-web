@@ -29,6 +29,7 @@ cp -a "$RENDERER_DIR"/renderer-*.js "$BACKUP/" 2>/dev/null || true
 cp -a "$RENDERER_DIR"/lexiang-*.js "$BACKUP/" 2>/dev/null || true
 cp -a "$RENDERER_DIR"/src-*.js "$BACKUP/" 2>/dev/null || true
 cp -a "$RENDERER_DIR"/dist-*.js "$BACKUP/" 2>/dev/null || true
+cp -a "$RENDERER_DIR"/auth-*.js "$BACKUP/" 2>/dev/null || true
 echo "备份完成: $BACKUP"
 
 install -m 0664 -o workbuddy -g workbuddy "$REPO/fpk/patched/app/adapter/server.mjs" "$ADAPTER_DIR/server.mjs"

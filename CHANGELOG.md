@@ -8,6 +8,7 @@
 - 双模式入口自动跳转（方案 A）：fnOS 应用中心的「WorkBuddy」与「WorkBuddy 桌面」两个快捷方式实际都指向根入口 `/<令牌>`，桌面模式下点击两者均落到「当前为桌面模式」503 指引页。gateway 现改为按当前模式自动 302：Web 模式访问 `/<令牌>/desktop[/...]` → `/<令牌>/`；桌面模式访问 `/<令牌>/` 等非 `desktop/` 的带令牌路径 → `/<令牌>/desktop/`；`/<令牌>/desktop` 仍 302 补齐斜杠；仅模式切换中 / 模式文件不可用时保留 503 说明页。涉及 `fpk/patched/app/gateway/server.mjs`、`tests/gateway/selftest_gateway.sh`、`README.md`、`docs/dual-mode-plan.md` §21。
 - 修正桌面入口页响应重复 `Content-Length`：KasmVNC 返回混合大小写 `Content-length`，gateway 原只删除 `Content-Length` 与 `content-length`，注入 `<head>` 脚本后又写入新的 `Content-Length`，导致浏览器报 `ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_LENGTH`。现按大小写不敏感的方式清除上游 `content-length` / `content-encoding` 再写入新值；selftest 模拟该头并断言仅一个 `Content-Length` 且与 body 长度一致。
 - 新增 `scripts/gateway-hotfix-deploy.sh`：root 下备份后热替换已安装的 `gateway/server.mjs` 并重启 App Center 应用、等待 health；用于不停机重装即可应用方案 A。
+- 修复 Web 模式下「发现 → 乐享知识库」点击「立即前往授权」后空白：授权页组件 `AuthGuide` 原使用 Electron `<webview>`，普通浏览器不存在该元素。`scripts/patch_runtime_renderer.py` 新增唯一锚点补丁，在 Web 适配层（`window.__wbWebAdapter` 为真）改用 `<iframe>`，桌面 Electron 保持 `<webview>`；`p1-hotfix-deploy.sh` 备份 `auth-*.js`，自测补充对应断言与幂等验证。另：`发现 → ima` 在普通浏览器中因 ima 远端页按 `navigator.userAgent` 选择宿主桥（仅 UA 含 `WorkBuddy`/`LearnBuddy` 时启用免登），只能点击面板内「立即登录」使用 ima 自身扫码登录；Web/桌面共用 UA 的方案不适用，详见 `docs/dual-mode-plan.md` §22。
 
 ## v5.11.8 — 2026-12-26
 
