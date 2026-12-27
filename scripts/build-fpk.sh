@@ -165,6 +165,13 @@ DEB_DIR="$BUILD/.deb"
 KASM_DIR="$BUILD/.kasm"
 APP="$BUILD/app"
 RUNTIME="$APP/runtime"
+TMP_REAL="$(realpath -m "${TMPDIR:-/tmp}")"
+BUILD_REAL="$(realpath -m "$BUILD")"
+case "$TMP_REAL" in
+    "$BUILD_REAL"|"$BUILD_REAL"/*)
+        die "TMPDIR 不能位于打包工作目录内（$TMP_REAL）：fnpack 会把 build 递归复制进 tmp，请把 TMPDIR 指向 build 之外的目录"
+        ;;
+esac
 if [ -z "$OUT" ]; then
     if [ "$NO_DESKTOP" = 1 ]; then
         OUT="$REPO/dist/workbuddy-${VERSION}-x86-webonly.fpk"
