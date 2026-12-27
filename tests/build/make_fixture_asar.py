@@ -8,6 +8,12 @@ from pathlib import Path
 FILES = {
     "package.json": json.dumps({"name": "workbuddy", "version": "5.11.8"}).encode(),
     "renderer/index.html": b"<!doctype html><title>fixture</title>",
+    "renderer/assets/dist-fixture.js": b"export{useInRouterContext as C,MemoryRouter as a};\n",
+    "renderer/assets/renderer-fixture.js": (
+        b"function createExtensionFederationHost(e){"
+        b"class ExtensionErrorBoundary extends e.Component{}"
+        b"return a(_.component,d??{})}\n"
+    ),
     "preload/index.js": b"// fixture preload\n",
     "main/daemon-app-server-entry.js": b"// fixture daemon entry\n",
     "main/daemon-bootstrap.js": b"// fixture bootstrap\n",

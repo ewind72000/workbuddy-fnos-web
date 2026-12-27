@@ -20,6 +20,7 @@
 - `README.md`、`NOTICE`、`LICENSE`（MIT）。
 
 ### 修正
+- 新增 `scripts/patch_runtime_renderer.py`：修复「资料库」tab 的隐藏 keep-alive `<wb-extension>` 挂载 ima 远程组件时，因 `useLocation` 缺少 react-router context 导致的崩溃；当远程组件不在宿主 Router 内时包一层共享 `MemoryRouter`，并接入 `build-fpk.sh` 与 `p1-hotfix-deploy.sh`。
 - 修正 README 中 `DCR` 的拼写。
 - 补齐设置页依赖的桌面本地 RPC 默认应答：`app:getAutoLaunchEnabled`（false）、`app:setAutoLaunchEnabled`、`window:getBundledRuntimeConfig`（与桌面默认一致）与 `window:saveBundledRuntimeConfig`，修复「设置 → 通用/安全中心」报 `No handler for ...` 的噪音。
 - 新增 `shim.js` 的 `wb-cover://cover/?u=...` 还原桥：外观设置里的封面图片在浏览器下还原回原始 https 地址，避免 `ERR_UNKNOWN_URL_SCHEME`。

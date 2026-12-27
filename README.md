@@ -33,7 +33,7 @@ adapter（adapter/server.mjs）── stdio JSON-RPC ──▶ runtime/main/daem
 ```
 fpk/base/                  fnOS 应用包骨架：manifest、cmd/（生命周期与安装回调）、wizard/（安装向导）、config/、ui/
 fpk/patched/app/adapter/   适配层源码：server.mjs、daemon-entry.cjs、shim.js
-scripts/                   构建、部署、迁移、路径重写、回滚、演练脚本、M0 桌面 PoC 启动器（poc-desktop-m0.sh）、P1 热修复（p1-hotfix-deploy.sh、patch_runtime_outbound.py）
+scripts/                   构建、部署、迁移、路径重写、回滚、演练脚本、M0 桌面 PoC 启动器（poc-desktop-m0.sh）、P1 热修复（p1-hotfix-deploy.sh、patch_runtime_outbound.py、patch_runtime_renderer.py）
 tests/callback-bridge/     MCP OAuth 回调桥与 WebSocket RPC 的自测/探针脚本
 tests/adapter/             adapter P1 热修复静态/补丁自测
 tests/gateway/            gateway 路由/状态页/切换控制（mock 上游与 stub main）自测
@@ -223,7 +223,7 @@ bash tests/gateway/selftest_gateway.sh
 
 覆盖：健康/鉴权、`/token/` 与 `/token/desktop/` 路由、桌面 `#path` 注入与 302/子路径、WebSocket 101、模式切换中/模式文件损坏的 503、状态页 CSRF 与同源校验、`--control-cmd` 调 `set-mode` 成功/失败（exit code 与输出）、无 control-cmd 时的面板降级提示。
 
-adapter P1 热修复自测（语法、LOCAL_REQUESTS 默认应答、`wb-cover://` 还原桥、`patch_runtime_outbound.py` 补丁/幂等/错误路径，不需要 runtime 或线上环境）：
+adapter P1 热修复自测（语法、LOCAL_REQUESTS 默认应答、`wb-cover://` 还原桥、`patch_runtime_outbound.py` 与 `patch_runtime_renderer.py` 的补丁/幂等/错误路径，不需要 runtime 或线上环境）：
 
 ```bash
 bash tests/adapter/selftest_adapter_p1.sh
@@ -260,7 +260,7 @@ bash scripts/preflight-desktop-deps.sh \
 ## 已知限制与升级
 
 - 当前适配 **5.11.8**；升级时替换官方 deb、更新 `fpk/base/manifest` 的 `version`，并核对 `fpk/base/cmd/install_callback` 里的运行时/可执行文件清单与 `scripts/build-fpk.sh` 的校验路径。
-- 运行时补丁按唯一锚点匹配：若新版本改动导致锚点不唯一或缺失，`patch_runtime_server.py` / `patch_runtime_outbound.py` 会显式失败退出（退出码 2），不会静默产出半成品。
+- 运行时补丁按唯一锚点匹配：若新版本改动导致锚点不唯一或缺失，`patch_runtime_server.py` / `patch_runtime_outbound.py` / `patch_runtime_renderer.py` 会显式失败退出（退出码 2），不会静默产出半成品。
 - 部署脚本的 `/vol2/@app*` 路径与 `/var/apps/<app>` 布局仍为默认假设；迁移引擎已支持自动探测旧 home/目标及 `WB_*` 环境变量/参数覆盖。
 - 仅支持 x86_64 且没有 Xvfb 回退路径；跨公网访问建议放在 TLS 反向代理或 VPN 之后，并把 `WB_OAUTH_REDIRECT_BASE` 设为浏览器可达地址。
 - 桌面双模式（Electron + KasmVNC）的 M1 生命周期与 gateway 子路径、M2 的 `ui/config` 双入口与状态页/切换按钮、M3 的双模式打包/依赖锁定/许可/CI 已实现并在开发机隔离环境验证；真机 fnOS 已完成 App Center 安装、数据迁移与 Web ↔ 桌面双向热切换实测（见 `docs/dual-mode-plan.md` §16）；P1 设置页热修复（`LOCAL_REQUESTS` 桌面默认应答、`wb-cover://` 还原、agent-harness 出站节点上限）见 §17；fnOS 应用中心里「桌面入口实际可见」仍以应用中心展示为准；GPU 降级与长期运行加固（M4）尚未实施。

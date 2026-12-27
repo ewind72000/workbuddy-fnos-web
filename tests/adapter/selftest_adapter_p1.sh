@@ -44,4 +44,20 @@ if python3 "$PATCHER" "$TMP/bad.js" >/dev/null 2>&1; then fail "缺少锚点应�
 echo 'const s=Math.min(1e5,e); const s=Math.min(1e5,e);' > "$TMP/dup.js"
 if python3 "$PATCHER" "$TMP/dup.js" >/dev/null 2>&1; then fail "重复锚点应失败"; fi
 
+# patch_runtime_renderer.py：隐藏 keep-alive 的 Router 兼容补丁
+RPATCH="$ROOT/scripts/patch_runtime_renderer.py"
+mkdir -p "$TMP/assets"
+echo 'export{useInRouterContext as C,MemoryRouter as a};' > "$TMP/assets/dist-test.js"
+cat > "$TMP/assets/renderer-test.js" <<'EOF'
+function createExtensionFederationHost(e){class ExtensionErrorBoundary extends e.Component{}return a(_.component,d??{})}
+EOF
+python3 "$RPATCH" "$TMP/assets" >/dev/null || fail "renderer 补丁失败"
+grep -q '__wbEnsureExtensionRouter' "$TMP/assets/renderer-test.js" || fail "renderer 补丁未生效"
+grep -q '__wbPatchUseInRouterContext' "$TMP/assets/renderer-test.js" || fail "renderer 补丁缺少路由检测"
+python3 "$RPATCH" "$TMP/assets" >/dev/null || fail "renderer 补丁幂等重跑失败"
+mkdir -p "$TMP/bad-assets"
+echo 'export{useInRouterContext as C,MemoryRouter as a};' > "$TMP/bad-assets/dist-test.js"
+echo 'function createExtensionFederationHost(e){return 1}' > "$TMP/bad-assets/renderer-test.js"
+if python3 "$RPATCH" "$TMP/bad-assets" >/dev/null 2>&1; then fail "renderer 缺少锚点应失败"; fi
+
 echo "全部通过（adapter P1 自测）"

@@ -13,3 +13,6 @@ __pycache__/
 # 本地配置与备份
 *.bak-pathrewrite
 .env
+
+# 本地依赖缓存
+deb-cache/

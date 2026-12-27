@@ -461,3 +461,9 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
   - `scripts/patch_runtime_outbound.py` + `build-fpk.sh`：将 `@genie/agent-harness` 出站消息节点上限由 `1e5` 提到 `1e6`，解决 `plugin.getPluginMarketplaces` 的 `Outbound message is too complex`；锚点缺失/重复时显式退出 2。
 - **测试**：`tests/adapter/selftest_adapter_p1.sh` 覆盖语法、LOCAL_REQUESTS、`wb-cover` 桥、outbound 补丁/幂等/错误路径；`tests/build/selftest_build.sh` 的 fixture asar 增加 agent-harness 文件并断言构建后补丁生效。
 - **遗留（非阻塞）**：`ima` 扩展 federated remote 报错（React Router context）、`agent-mail` 重复注册 layout 告警、`plugin.getPluginMarketplaces` 的 outbound 修复需线上复测、真实桌面账号登录/OAuth 回调与共享登录态全链路、M4 加固。
+
+## 18. P4 资料库隐藏 keep-alive 修复（2026-12-27）
+
+- **根因**：资料库远程应用（library remote）的 `ExtensionKeepAliveHost` 会在后台预载已连接连接器对应的扩展，ima 以 `<wb-extension data-inactive="true">` 隐藏挂载；该挂载点在 library 自己的 React 树里，拿不到宿主共享 `react-router` 的 context，ima 远程组件调用 `useLocation()` 时抛 invariant 并显示「网络异常重新加载」。直接打开扩展页或新建任务页不会触发。
+- **修复**：`scripts/patch_runtime_renderer.py` 在宿主 `createExtensionFederationHost` 渲染远程组件处包 `__wbEnsureExtensionRouter`：`useInRouterContext()` 为 false 时用宿主共享的 `MemoryRouter` 包裹；已有 Router 时原样渲染。同时修正 `patch_runtime_renderer.py` 的锚点校验/幂等（`renderer-*.js` 唯一含 `createExtensionFederationHost`，共享 router chunk 为 `dist-*.js` 中导出 `C as useInRouterContext`、`a as MemoryRouter`），接入 `build-fpk.sh` 与 `p1-hotfix-deploy.sh`。
+- **验证**：CDP 拦截修补后的 `renderer-*.js`，真实点击「资料库」tab 后 hidden host 仍出现，但 ima 不再报错、无 useLocation invariant；`lexiang`/`tdocs` 仍为未安装提示（隐藏、非阻塞）。`tests/adapter/selftest_adapter_p1.sh` 覆盖补丁/幂等/缺锚点失败路径。

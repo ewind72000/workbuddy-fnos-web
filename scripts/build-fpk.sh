@@ -237,6 +237,8 @@ python3 "$SCRIPT_DIR/patch_runtime_server.py" "$RUNTIME/main/server.js"
 log "给 agent-harness-server.js 提高出站消息节点上限"
 python3 "$SCRIPT_DIR/patch_runtime_outbound.py" \
   "$RUNTIME/node_modules/@genie/agent-harness/lib/server/agent-harness-server.js"
+log "给 renderer 打隐藏 keep-alive 的 Router 兼容补丁"
+python3 "$SCRIPT_DIR/patch_runtime_renderer.py" "$RUNTIME/renderer/assets"
 mkdir -p "$RUNTIME/app.asar.unpacked"
 for d in cli resources node_modules main preload renderer native tencent-docs; do
     ln -sfn "../$d" "$RUNTIME/app.asar.unpacked/$d"

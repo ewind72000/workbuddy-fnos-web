@@ -6,6 +6,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 APP_CTR="${APP_CTR:-/vol2/@appcenter/workbuddy}"
 ADAPTER_DIR="$APP_CTR/adapter"
+RENDERER_DIR="$APP_CTR/runtime/renderer/assets"
 RUNTIME_AHS="$APP_CTR/runtime/node_modules/@genie/agent-harness/lib/server/agent-harness-server.js"
 CLI="${APPCENTER_CLI:-/usr/trim/bin/appcenter-cli}"
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -15,18 +16,22 @@ BACKUP="/root/workbuddy-p1-hotfix-$TS"
 for f in "$ADAPTER_DIR/server.mjs" "$ADAPTER_DIR/shim.js" "$RUNTIME_AHS"; do
   [ -f "$f" ] || { echo "缺少文件: $f"; exit 1; }
 done
+[ -d "$RENDERER_DIR" ] || { echo "缺少目录: $RENDERER_DIR"; exit 1; }
 id workbuddy >/dev/null 2>&1 || { echo "缺少 workbuddy 系统用户"; exit 1; }
 
 mkdir -p "$BACKUP"
 cp -a "$ADAPTER_DIR/server.mjs" "$BACKUP/server.mjs"
 cp -a "$ADAPTER_DIR/shim.js" "$BACKUP/shim.js"
 cp -a "$RUNTIME_AHS" "$BACKUP/agent-harness-server.js"
+cp -a "$RENDERER_DIR"/renderer-*.js "$BACKUP/" 2>/dev/null || true
 echo "备份完成: $BACKUP"
 
 install -m 0664 -o workbuddy -g workbuddy "$REPO/fpk/patched/app/adapter/server.mjs" "$ADAPTER_DIR/server.mjs"
 install -m 0664 -o workbuddy -g workbuddy "$REPO/fpk/patched/app/adapter/shim.js" "$ADAPTER_DIR/shim.js"
 python3 "$REPO/scripts/patch_runtime_outbound.py" "$RUNTIME_AHS"
 chown workbuddy:workbuddy "$RUNTIME_AHS" 2>/dev/null || true
+python3 "$REPO/scripts/patch_runtime_renderer.py" "$RENDERER_DIR"
+chown workbuddy:workbuddy "$RENDERER_DIR"/renderer-*.js 2>/dev/null || true
 
 echo "已更新 adapter/server.mjs、adapter/shim.js、agent-harness-server.js，重启应用…"
 "$CLI" stop workbuddy >/dev/null 2>&1 || true
