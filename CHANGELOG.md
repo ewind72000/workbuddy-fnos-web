@@ -37,6 +37,9 @@
 - 修正 Web 适配层 `localModels.getDeploymentPlan` 返回 `{}` 导致「设置 → 模型」页崩溃（读取 `engine.ready`）：返回结构合法的默认计划，模型设置页可正常打开并展示模型列表。
 - 修正「设置 → 套餐与积分」内嵌 iframe 因第三方 Cookie 被浏览器拦截导致扫码后仍停留在二维码的问题：改为提示并在新标签页打开官方登录/套餐页面。
 - 补充 Web 适配层网络上下文：`WB_OAUTH_REDIRECT_BASE` 未设置时 `cmd/main` 自动使用本机首个 LAN IPv4（`http://<LAN_IP>:28471/_wb`）；部署 at-rest 凭据引导文件后云端 API 401 问题消失。
+- `fpk/base/cmd/main` 启动参数加 `--user-agent`（由 Chromium 主版本拼出 `Mozilla/5.0 ... Chrome/<ver>.0.0.0 Safari/537.36 WorkBuddy/5.11.8`，支持 `WB_BROWSER_UA` 覆盖）：ima 知识库页面只在 UA 匹配 `workbuddy|learnbuddy` 时才加载 WorkBuddyBridge；默认 `HeadlessChrome` UA 会选到未实现的 WOt 桥，修复「发现 → ima」加载不出数据。
+- `adapter/server.mjs` 为 daemon 子进程设置 `TMPDIR/TMP/TEMP=${DATA_ROOT}/tmp`，避开多用户共享 `/tmp/workbuddy-host-cli` 的所有权冲突；修复设置 → 模型 → 辅助任务模型报 `modelVariants.getLite` / `EACCES: permission denied, mkdir` 的「辅助任务模型加载失败」。
+- `scripts/patch_runtime_renderer.py` 新增 Flat 侧栏补丁：Flat 视图下把 `grouped-sub-*` 定时任务分组也交给 `ht`/持久化 `groupVisibleCount`，且 `wt` 收起时同样清理这些 key；修复会话分组中定时任务分组「查看更多 (N)」/「收起」无反应。
 - 真机 fnOS 部署验证：旧 WorkBuddy 数据迁移校验通过（101,440 文件、DB quick_check、JSON 改写 0 mismatch）；Web 与桌面双向热切换、失败回滚与 web 入口回归通过（见 `docs/dual-mode-plan.md` §16）。
 
 ### 说明

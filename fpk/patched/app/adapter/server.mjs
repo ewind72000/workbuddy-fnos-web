@@ -53,6 +53,10 @@ const UI_REAL_ROOT = (() => {
 })();
 const SHIM_FILE = path.join(HERE, 'shim.js');
 const LOG_FOLDER = path.join(DATA_ROOT, 'logs');
+// 避免多个系统用户共用 /tmp/workbuddy-host-cli：守护进程/sidecar 用 os.tmpdir()
+// 拼 hosted CLI 工作目录，若 /tmp/workbuddy-host-cli 属别的用户，辅助模型加载
+// （modelVariants.getLite）会因 EACCES 失败。把 daemon 的 TMPDIR 收到本应用数据目录。
+const WB_TMP_DIR = path.join(DATA_ROOT, 'tmp');
 // 内置/用户扩展的资源根目录。守护进程给前端的扩展清单里，资源地址都是
 // wb-extension://<id>/...；普通浏览器不认识这个自定义协议，因此为 Web 端
 // 把它们改写到本服务的 /_wb/ext/<id>/...，并从下列目录静态提供文件。
@@ -400,6 +404,7 @@ class DaemonLink {
   }
 
   spawnDaemon() {
+    try { fs.mkdirSync(WB_TMP_DIR, { recursive: true, mode: 0o700 }); } catch {}
     const childEnv = {
       ...process.env,
       WB_APP_DIR: APP_ROOT,
@@ -417,6 +422,9 @@ class DaemonLink {
       WORKBUDDY_MENU_LOCALE: process.env.WB_LOCALE || 'zh-CN',
       WORKBUDDY_IS_PACKAGED: '1',
       WORKBUDDY_FS_PROTECTION_ROLE: 'daemon',
+      TMPDIR: WB_TMP_DIR,
+      TMP: WB_TMP_DIR,
+      TEMP: WB_TMP_DIR,
       // runtime/main/server.js 的单函数补丁让 resolveMcpOAuthRedirectBase() 优先使用
       // 该环境变量，而不是产品配置里的 mcpSchemaUrl（登录后会变成 workbuddy:// deep link）。
       WORKBUDDY_MCP_OAUTH_REDIRECT_BASE: OAUTH_BASE,

@@ -477,3 +477,13 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 - **验证**：临时副本上执行补丁、`node --input-type=module --check` 通过；`tests/adapter/selftest_adapter_p1.sh` 通过（fixture 覆盖两个新锚点与幂等）。补丁后的 `.wb-orig` 备份仍保留。
 - **构建产物**（2026-12-27 16:54）：`dist/workbuddy-5.11.8-x86.fpk`，606,162,056 字节，sha256 `006c4153e18ed4b9141f96f48380d4b2e3c2996c0323147c63b404b63bc4272d`，manifest checksum `d258dd6e3d7746bc440155aaaec8a65f`；lexiang chunk sha256 `d0b576dcd31bee08802bad53b0c1e879bafadf4b2ab8dcadee8fa8e4e2bba13a`；`p1-hotfix-deploy.sh` 同步备份/修正 lexiang chunk 属主。
 - **状态**：仍需 root 执行 `bash scripts/p1-hotfix-deploy.sh`（或安装新构建 fpk）后才能在生产验证；生产当前运行的是上一版 renderer（仅 Router 补丁）。
+
+## 20. P5：ima 数据加载、辅助任务模型与 Flat 分组查看更多（2026-12-27）
+
+- **ima 发现页加载不出数据**：外层 WorkBuddy Web 未修复前，`发现 → ima` iframe 先显示 ima 登录页；登录后仍无线索，因为 ima 页面脚本按 `navigator.userAgent` 在 `M`(WorkBuddyBridge) / `WOt` 之间选桥，只有 UA 匹配 `/workbuddy|learnbuddy/i` 才选前者；无头 Chromium 默认 `HeadlessChrome/154` 选到 `WOt`，`getToken` 抛 `Method not implemented.`。CDP 对主页面与 iframe 同时设置 UA 并重载 iframe 后，ima 知识库正常显示个人/共享知识库与文件数据；修复为 `cmd/main` 的 Chromium 启动参数增加 `--user-agent`（含 `WorkBuddy/5.11.8`，可被 `WB_BROWSER_UA` 覆盖）。
+- **辅助任务模型加载失败**：设置 → 模型 → 辅助任务模型报「加载失败，请稍后重试」；CDP 复核 `window.wb.invoke('wb:modelVariants:getLite', [])` 返回 `EACCES: permission denied, mkdir '/tmp/workbuddy-host-cli/__workbuddy_cli_host__-0-...'`。`/tmp/workbuddy-host-cli` 属用户 `ewind72000`（755），workbuddy 守护进程无法创建子目录；修复为 `adapter/server.mjs` 启动 daemon 时注入 `TMPDIR/TMP/TEMP=${DATA_ROOT}/tmp`，使 `os.tmpdir()` 指向应用自有目录（`/vol2/@appdata/workbuddy/tmp`）。不依赖删除共享 `/tmp` 目录，对其他用户/实例互不影响。
+- **会话分组 → 定时任务分组「查看更多」无反应**：新版 Flat 侧栏把定时任务目录（`ut.current` 里的 `grouped-sub-workdir:...automation-...`）的「查看更多」回调 `St` 路由到 `pt/scheduledTaskGroupVisibleCount`，但 `deriveFlatRows` 的 `appendSubfolder` 只读取通用 `ht/groupVisibleCount` 与 `groupCollapsedMap`；因此点击只改 `pt` 不改变列表。`St` 和 `wt` 的 scheduled 特殊分支在 Flat 下应视为普通组：`scripts/patch_runtime_renderer.py` 增加 FLAT 两处替换（`St` 的 `ut.current.has(e)` 前加 `!fn&&`；`wt` 清理 `ht` 的循环条件改为 `(!fn&&ut.current.has(n))`），旧侧栏路径行为不变。CDP 拦截替换测试：点击「查看更多 (6)」后显示「收起」，再点「收起」恢复 `(6)`，双向通过。
+- **验证**：`tests/adapter/selftest_adapter_p1.sh` 扩展 fixture 与断言（FLAT showmore/collapse、`cmd/main` UA、adapter TMPDIR），已通过。生产资产属 `workbuddy`，本会话用户无写权限，需 root 部署。
+
+- **构建产物**（2026-12-27 18:06）：`dist/workbuddy-5.11.8-x86.fpk`，606,420,008 字节，sha256 `4371dbb6f5c2cc3b50abb5238ddb25ad7c206f8fe3c65a6b63772ef29f1777f6`，manifest checksum `4938d97df1fa8a88bd556e9da3dc101e`；已从 fpk 解包复核 `cmd/main` UA、adapter `TMPDIR` 与 `src-*.js` 的 Flat show-more/collapse 补丁。
+- **部署**：`scripts/p1-hotfix-deploy.sh` 已纳入 `cmd/main` 安装（root:root 0755）、renderer/sidecar 补丁及 JS 属主回收（renderer 目录下 root 属主 JS 改回 workbuddy）；root 运行后重启应用并等 `http://127.0.0.1:28471/_wb/health`。

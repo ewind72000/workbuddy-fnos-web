@@ -3,7 +3,8 @@
 """修补 WorkBuddy Web 运行时 renderer 的两个兼容问题：
 1) 资料库隐藏 keep-alive 挂载 ima 扩展时的 useLocation 崩溃；
 2) ima 扩展 fallback grant 失效后 renderer 仍缓存旧 token 的问题；
-3) 普通浏览器里 lexiang 页面误走 <webview> 分支导致空白的问题。
+3) 普通浏览器里 lexiang 页面误走 <webview> 分支导致空白的问题；
+4) 侧边栏分组（新版 Flat 视图）里定时任务分组「查看更多」无反应的问题。
 
 WorkBuddy 资料库应用（library remote）会在后台预载已连接连接器对应的扩展，
 其中一个按钮是被渲染为隐藏 <wb-extension> 的 ima。该隐藏挂载点位于
@@ -62,6 +63,20 @@ LEXIANG_PATCH = (
     "!e&&t&&!window.__wbWebAdapter&&l(M(t))"
 )
 LEXIANG_MARK = "!window.__wbWebAdapter&&l(M(t))"
+FLAT_SHOWMORE_ANCHOR = (
+    "St=(0,Q.useCallback)((e,n)=>{if(ut.current.has(e)){mt(r=>{let i=r[e]??3"
+)
+FLAT_SHOWMORE_PATCH = (
+    "St=(0,Q.useCallback)((e,n)=>{if(!fn&&ut.current.has(e)){mt(r=>{let i=r[e]??3"
+)
+FLAT_COLLAPSE_ANCHOR = (
+    "for(let n of e)ut.current.has(n)||r[n]===void 0||(delete r[n],persistGroupVisibleCount(n,5),i=!0)"
+)
+FLAT_COLLAPSE_PATCH = (
+    "for(let n of e)(!fn&&ut.current.has(n))||r[n]===void 0||(delete r[n],persistGroupVisibleCount(n,5),i=!0)"
+)
+FLAT_MARK_SHOW = "if(!fn&&ut.current.has(e)){mt(r=>{let i=r[e]??3"
+FLAT_MARK_COLLAPSE = "for(let n of e)(!fn&&ut.current.has(n))||r[n]===void 0||("
 
 
 def find_router_asset(assets: Path):
@@ -107,6 +122,20 @@ def find_lexiang_asset(assets: Path):
     return matches[0][0], matches[0][1], None
 
 
+def find_flat_asset(assets: Path):
+    matches = []
+    for path in sorted(assets.glob("*.js")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if FLAT_SHOWMORE_ANCHOR in text or FLAT_MARK_SHOW in text:
+            matches.append((path, text))
+    if len(matches) != 1:
+        return None, None, f"flat_chunks={[p.name for p, _ in matches]}"
+    return matches[0][0], matches[0][1], None
+
+
 def write_with_backup(path: Path, data: bytes):
     backup = path.with_suffix(path.suffix + ".wb-orig")
     if not backup.exists():
@@ -140,8 +169,15 @@ def main(argv):
         return 2
     lexiang_patched = LEXIANG_MARK in lexiang_src
 
-    if host_patched and router_patched and lexiang_patched:
-        print(f"already patched: {host_path}, {lexiang_path}")
+    flat_path, flat_src, err = find_flat_asset(assets)
+    if err:
+        print(err, file=sys.stderr)
+        return 2
+    flat_show_patched = FLAT_MARK_SHOW in flat_src
+    flat_collapse_patched = FLAT_MARK_COLLAPSE in flat_src
+    flat_patched = flat_show_patched and flat_collapse_patched
+    if host_patched and router_patched and lexiang_patched and flat_patched:
+        print(f"already patched: {host_path}, {lexiang_path}, {flat_path}")
         return 0
 
     host_out = host_src
@@ -183,6 +219,18 @@ def main(argv):
             return 2
         lexiang_out = lexiang_src.replace(LEXIANG_ANCHOR, LEXIANG_PATCH, 1)
 
+    flat_out = flat_src
+    for anchor, patch, label, already in (
+        (FLAT_SHOWMORE_ANCHOR, FLAT_SHOWMORE_PATCH, "showmore", flat_show_patched),
+        (FLAT_COLLAPSE_ANCHOR, FLAT_COLLAPSE_PATCH, "collapse", flat_collapse_patched),
+    ):
+        if already:
+            continue
+        if flat_out.count(anchor) != 1:
+            print(f"anchor_count(flat_{label})={flat_out.count(anchor)} in {flat_path}", file=sys.stderr)
+            return 2
+        flat_out = flat_out.replace(anchor, patch, 1)
+
     try:
         if host_out != host_src:
             backup = write_with_backup(host_path, host_out.encode("utf-8"))
@@ -193,6 +241,11 @@ def main(argv):
             backup = write_with_backup(lexiang_path, lexiang_out.encode("utf-8"))
             print(f"patched {lexiang_path}: bytes {len(lexiang_src)} -> {len(lexiang_out)}")
             print("sha256", hashlib.sha256(lexiang_out.encode("utf-8")).hexdigest())
+            print(f"backup {backup}")
+        if not flat_patched:
+            backup = write_with_backup(flat_path, flat_out.encode("utf-8"))
+            print(f"patched {flat_path}: bytes {len(flat_src)} -> {len(flat_out)}")
+            print("sha256", hashlib.sha256(flat_out.encode("utf-8")).hexdigest())
             print(f"backup {backup}")
     except OSError as exc:
         print(f"cannot write renderer assets: {exc}", file=sys.stderr)

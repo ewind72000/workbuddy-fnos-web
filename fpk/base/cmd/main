@@ -424,11 +424,21 @@ browser_is_up() {
 
 # 启动 Chromium 本体（about:blank），不把访问令牌放进 argv。
 browser_launch() {
+    # ima 知识库 iframe 只在其 UA 匹配 /workbuddy|learnbuddy/i 时才加载 WorkBuddyBridge；
+    # 默认 HeadlessChrome UA 会选到未实现的 WOt 桥，导致知识库加载不出数据。
+    local browser_ua="${WB_BROWSER_UA:-}"
+    if [ -z "${browser_ua}" ]; then
+        local chromium_major
+        chromium_major="$("$CHROMIUM_BIN" --version 2>/dev/null | sed -n 's/^Chromium \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+        [ -n "${chromium_major}" ] || chromium_major="154"
+        browser_ua="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromium_major}.0.0.0 Safari/537.36 WorkBuddy/5.11.8"
+    fi
     local -a argv=(
         "$CHROMIUM_BIN"
         --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage
         --no-first-run --no-default-browser-check --disable-background-networking --disable-sync
         --hide-scrollbars --mute-audio --window-size=1440,900
+        "--user-agent=${browser_ua}"
         --remote-debugging-address=127.0.0.1 "--remote-debugging-port=${CDP_PORT}"
         "--user-data-dir=${BROWSER_PROFILE_DIR}" about:blank
     )
