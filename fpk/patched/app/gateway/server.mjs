@@ -5,6 +5,7 @@
  * 对外只暴露一个带 token 的入口：
  *   /<token>/            → Web 适配器（保留原路径，adapter 自己校验/发 cookie）
  *   /<token>/desktop/    → KasmVNC（只反代回环 web/websocket 端口，并注入 noVNC #path）
+ *   非当前模式的入口（Web 模式的 /desktop/、桌面模式的根/Web 路径）302 跳到当前模式入口
  *   /_wb/health          → 网关健康检查（不泄露上游信息）
  *   /_wb/panel           → 模式状态/切换页（token/cookie 鉴权；按钮只调用 cmd/main set-mode web|desktop）
  *
@@ -446,6 +447,15 @@ function writeHtml(res, status, title, message, extraHeaders = {}) {
     res.end(body);
 }
 
+function redirect(res, location) {
+    res.writeHead(302, {
+        Location: location,
+        'Content-Length': 0,
+        'Cache-Control': 'no-store',
+    });
+    res.end();
+}
+
 function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
@@ -716,21 +726,23 @@ const server = http.createServer((req, res) => {
     }
 
     if (mode === 'web') {
-        // /<token>/desktop 在 Web 模式下明确不可用，不自动转发。
-        if (tokenInPath(url.pathname) !== null && /^desktop(?:\/|$)/.test(tokenInPath(url.pathname))) {
-            writeHtml(res, 503, '当前为 Web 模式', '桌面入口当前不可用。请切换到桌面模式后刷新；Web 入口继续使用 <code>/' + escapeHtml(token) + '/</code>。<br><a href="/' + token + '/_wb/panel">打开模式控制面板</a>');
+        // 非当前模式的入口自动跳到当前模式入口（fnOS 应用中心两个图标都可能只带根路径）。
+        const rest = tokenInPath(url.pathname);
+        if (rest !== null && /^desktop(?:\/|$)/.test(rest)) {
+            redirect(res, `/${token}/`);
             return;
         }
         proxyHttp(req, res, cfg.web, req.url || '/', { mode });
         return;
     }
 
-    // desktop 模式：只接受 /<token>/desktop/... 入口，避免把桌面裸露在其他路径。
+    // desktop 模式：只反代 /<token>/desktop/...；其余带 token 的路径 302 跳到桌面入口。
     const desktopRoute = parseDesktopPath(url.pathname);
     if (!desktopRoute) {
-        const webEntry = tokenInPath(url.pathname) !== null && !/^desktop(?:\/|$)/.test(tokenInPath(url.pathname));
+        const rest = tokenInPath(url.pathname);
+        const webEntry = rest !== null && !/^desktop(?:\/|$)/.test(rest);
         if (webEntry) {
-            writeHtml(res, 503, '当前为桌面模式', 'Web 入口当前不可用；请使用桌面入口 <code>/' + escapeHtml(token) + '/desktop/</code>。<br><a href="/' + token + '/_wb/panel">打开模式控制面板</a>');
+            redirect(res, `/${token}/desktop/`);
             return;
         }
         writeHtml(res, 404, '地址不可用', '请从飞牛桌面的 WorkBuddy 入口打开。');
@@ -741,12 +753,7 @@ const server = http.createServer((req, res) => {
         return;
     }
     if (desktopRoute.redirectToSlash) {
-        res.writeHead(302, {
-            Location: `/${token}/desktop/${url.search}`,
-            'Content-Length': 0,
-            'Cache-Control': 'no-store',
-        });
-        res.end();
+        redirect(res, `/${token}/desktop/${url.search}`);
         return;
     }
     const upstreamPath = `${desktopRoute.rest}${url.search}`;

@@ -157,9 +157,12 @@ req GET "/" 401
 req GET "/$TOKEN/" 200
 body_has "WEB /$TOKEN/"
 req GET "/$TOKEN/" 403 -H "Origin: http://evil.example"
-req GET "/$TOKEN/desktop/" 503
-body_has "当前为 Web 模式"
-body_has "模式控制面板"
+req GET "/$TOKEN/desktop/" 302
+header_has "location: /$TOKEN/"
+req GET "/$TOKEN/desktop" 302
+header_has "location: /$TOKEN/"
+req GET "/$TOKEN/desktop/foo?x=1" 302
+header_has "location: /$TOKEN/"
 
 echo "[2] status JSON / panel auth"
 req GET "/_wb/status" 401
@@ -191,9 +194,12 @@ grep -qx "set-mode desktop" "$STUB_LOG" || fail "stub 未收到 set-mode desktop
 [ "$(cat "$MODE_FILE")" = "desktop" ] || fail "mode 文件未更新"
 
 echo "[4] desktop routing / noVNC path / redirect"
-req GET "/$TOKEN/" 503
-body_has "当前为桌面模式"
-body_has "模式控制面板"
+req GET "/$TOKEN/" 302
+header_has "location: /$TOKEN/desktop/"
+req GET "/$TOKEN" 302
+header_has "location: /$TOKEN/desktop/"
+req GET "/$TOKEN/foo?x=1" 302
+header_has "location: /$TOKEN/desktop/"
 req GET "/$TOKEN/desktop/" 200
 header_has "set-cookie: workbuddy_token="
 body_has "DESKTOP /"

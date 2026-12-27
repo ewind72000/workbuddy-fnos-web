@@ -2,6 +2,12 @@
 
 本项目采用 [语义化版本](https://semver.org/lang/zh-CN/) 约定，版本号对应适配的 WorkBuddy 官方版本。
 
+## v5.11.8 修订 — 2026-12-27（未发布）
+
+### 修正
+- 双模式入口自动跳转（方案 A）：fnOS 应用中心的「WorkBuddy」与「WorkBuddy 桌面」两个快捷方式实际都指向根入口 `/<令牌>`，桌面模式下点击两者均落到「当前为桌面模式」503 指引页。gateway 现改为按当前模式自动 302：Web 模式访问 `/<令牌>/desktop[/...]` → `/<令牌>/`；桌面模式访问 `/<令牌>/` 等非 `desktop/` 的带令牌路径 → `/<令牌>/desktop/`；`/<令牌>/desktop` 仍 302 补齐斜杠；仅模式切换中 / 模式文件不可用时保留 503 说明页。涉及 `fpk/patched/app/gateway/server.mjs`、`tests/gateway/selftest_gateway.sh`、`README.md`、`docs/dual-mode-plan.md` §21。
+- 新增 `scripts/gateway-hotfix-deploy.sh`：root 下备份后热替换已安装的 `gateway/server.mjs` 并重启 App Center 应用、等待 health；用于不停机重装即可应用方案 A。
+
 ## v5.11.8 — 2026-12-26
 
 首个公开版本，适配 WorkBuddy **5.11.8**（fnOS 原生 Web 端口）。
