@@ -62,7 +62,12 @@ const [webPort, deskPort] = process.argv.slice(2).map(Number);
 function make(tag, port) {
     const s = http.createServer((req, res) => {
         const body = `<!doctype html><html><head><title>${tag}</title></head><body>${tag} ${req.url}</body></html>`;
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        if (tag === 'DESKTOP') {
+            // 模拟真实 KasmVNC 的混合大小写响应头
+            res.writeHead(200, ['content-type', 'text/html; charset=utf-8', 'Content-length', String(Buffer.byteLength(body))]);
+        } else {
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        }
         res.end(body);
     });
     s.on('upgrade', (req, sock) => {
@@ -204,6 +209,11 @@ req GET "/$TOKEN/desktop/" 200
 header_has "set-cookie: workbuddy_token="
 body_has "DESKTOP /"
 body_has "desktop/websockify"
+cl_count="$(grep -ci '^content-length:' "$TMP/resp.headers" || true)"
+[ "$cl_count" = "1" ] || fail "desktop 响应 Content-Length 数量应为 1，实际 $cl_count"
+cl_declared="$(grep -i '^content-length:' "$TMP/resp.headers" | head -n1 | tr -d '\r' | awk '{print $2}')"
+cl_actual="$(wc -c < "$TMP/resp.body" | tr -d ' ')"
+[ "$cl_declared" = "$cl_actual" ] || fail "desktop 响应 Content-Length($cl_declared) 与 body 长度($cl_actual) 不符"
 req GET "/$TOKEN/desktop" 302
 header_has "location: /$TOKEN/desktop/"
 req GET "/$TOKEN/desktop/foo?x=1" 200

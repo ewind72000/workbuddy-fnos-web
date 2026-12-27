@@ -582,10 +582,12 @@ function proxyHttp(req, res, target, upstreamPath, opts = {}) {
                 let html = Buffer.concat(chunks).toString('utf8');
                 html = injectPathScript(html, opts.injectPath);
                 const body = Buffer.from(html, 'utf8');
-                delete outHeaders['Content-Length'];
-                delete outHeaders['content-length'];
-                delete outHeaders['Content-Encoding'];
-                delete outHeaders['content-encoding'];
+                // 上游可能有任意大小写（KasmVNC 发送 `Content-length`），必须大小写不敏感去重，
+                // 否则会同时出现两个 Content-Length，浏览器报 ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_LENGTH。
+                for (const key of Object.keys(outHeaders)) {
+                    const lower = key.toLowerCase();
+                    if (lower === 'content-length' || lower === 'content-encoding') delete outHeaders[key];
+                }
                 outHeaders['Content-Length'] = String(body.length);
                 res.writeHead(status, outHeaders);
                 res.end(body);
