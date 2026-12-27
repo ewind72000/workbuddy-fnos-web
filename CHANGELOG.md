@@ -20,7 +20,7 @@
 - `README.md`、`NOTICE`、`LICENSE`（MIT）。
 
 ### 修正
-- `patch_runtime_renderer.py` 扩展：`createExtensionInvokeRouter` 的 fallback grant 缓存遇 `PERMISSION_DENIED` / `EXTENSION_CONTEXT_STALE` / `fallback grant is invalid/stale` 时清缓存并重试一次；lexiang 远程页在 Web 适配层（无 Electron `<webview>`）回落到原生 iframe 分支，修复「乐享知识库打开空白」。
+- `patch_runtime_renderer.py` 扩展：`createExtensionInvokeRouter` 的 fallback grant 缓存遇 `PERMISSION_DENIED` / `EXTENSION_CONTEXT_STALE` / `fallback grant is invalid/stale` 时清缓存并重试一次；lexiang 远程页在 Web 适配层（`window.__wbWebAdapter = true`，无 Electron `<webview>`）回落到原生 iframe 分支，修复「乐享知识库打开空白」。
 - 新增 `scripts/patch_runtime_renderer.py`：修复「资料库」tab 的隐藏 keep-alive `<wb-extension>` 挂载 ima 远程组件时，因 `useLocation` 缺少 react-router context 导致的崩溃；当远程组件不在宿主 Router 内时包一层共享 `MemoryRouter`，并接入 `build-fpk.sh` 与 `p1-hotfix-deploy.sh`。
 - 修正 README 中 `DCR` 的拼写。
 - 补齐设置页依赖的桌面本地 RPC 默认应答：`app:getAutoLaunchEnabled`（false）、`app:setAutoLaunchEnabled`、`window:getBundledRuntimeConfig`（与桌面默认一致）与 `window:saveBundledRuntimeConfig`，修复「设置 → 通用/安全中心」报 `No handler for ...` 的噪音。

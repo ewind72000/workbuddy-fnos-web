@@ -1017,6 +1017,7 @@
   window.__workbuddyStartupPerfD = { drain: () => [] };
   window.__workbuddyDevtoolsTerminal = { attach: () => () => {} };
   window.__workbuddyResourceMonitor = { on: () => () => {} };
+  window.__wbWebAdapter = true;
 
   window.__wbInvoke = (...callArgs) =>
     hostBridge.invoke(...callArgs).catch((err) => {

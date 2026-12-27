@@ -59,9 +59,9 @@ LEXIANG_ANCHOR = (
 )
 LEXIANG_PATCH = (
     "let t=(await r.getProductConfiguration?.())?.privateHost?.lexiangHost;"
-    "!e&&t&&typeof window.__wbInvoke!==`function`&&l(M(t))"
+    "!e&&t&&!window.__wbWebAdapter&&l(M(t))"
 )
-LEXIANG_MARK = "typeof window.__wbInvoke!==`function`&&l(M(t))"
+LEXIANG_MARK = "!window.__wbWebAdapter&&l(M(t))"
 
 
 def find_router_asset(assets: Path):
