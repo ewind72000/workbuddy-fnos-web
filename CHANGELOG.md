@@ -21,6 +21,11 @@
 
 ### 修正
 - 修正 README 中 `DCR` 的拼写。
+- 补齐设置页依赖的桌面本地 RPC 默认应答：`app:getAutoLaunchEnabled`（false）、`app:setAutoLaunchEnabled`、`window:getBundledRuntimeConfig`（与桌面默认一致）与 `window:saveBundledRuntimeConfig`，修复「设置 → 通用/安全中心」报 `No handler for ...` 的噪音。
+- 新增 `shim.js` 的 `wb-cover://cover/?u=...` 还原桥：外观设置里的封面图片在浏览器下还原回原始 https 地址，避免 `ERR_UNKNOWN_URL_SCHEME`。
+- 新增 `scripts/patch_runtime_outbound.py`：把 agent-harness 出站消息的节点复杂度上限从 `1e5` 提到 `1e6`（字节上限不变），修复「应用市场 / plugin.getPluginMarketplaces」的 `Outbound message is too complex`；`scripts/build-fpk.sh` 构建时自动调用，锚点缺失/重复时显式失败退出。
+- 新增 `scripts/p1-hotfix-deploy.sh`：root 下备份后热替换 adapter/server.mjs、shim.js 并给 runtime 的 agent-harness-server.js 打补丁，重启应用并等待 health；适配已正式安装的 App Center 应用。
+- 新增 `tests/adapter/selftest_adapter_p1.sh`；`tests/build/selftest_build.sh` 增加 runtime outbound 补丁断言，fixture asar 补上 agent-harness fixture。
 - 修正 gateway `tokenInPath()` 切片错误导致 `/token/desktop/` 入口被误判为 Web 入口；修正双模式切换锁被后台子进程继承与 daemon 子进程清理范围过宽的问题。
 - 修正无头 Chromium 经 `runuser` 以包用户启动时缺少 `HOME`/`XDG_*`，导致 crashpad 报 `--database is required`；启动前同步修正浏览器 profile 与 HOME 子目录属主。
 - 修正以 root 运行 `cmd/main` 时 `var/run` 归 root 所有，导致桌面启动器写 pid 报 `Permission denied`；新增 `prepare_runtime_dirs` 在启动/加锁前将运行目录交给包用户，`mode-generation` 原子写入，`dbus-daemon` 改为以包用户启动。

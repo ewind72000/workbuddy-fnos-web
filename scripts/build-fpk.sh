@@ -176,8 +176,7 @@ fi
 log "版本 ${VERSION}，工作目录 ${BUILD}，模式 $( [ "$NO_DESKTOP" = 1 ] && echo web-only || echo dual-mode )"
 mkdir -p "$BUILD"
 rm -rf "$DEB_DIR" "$KASM_DIR" "$APP"
-rm -f "$BUILD/cmd" "$BUILD/config" "$BUILD/manifest" "$BUILD/wizard" \
-      "$BUILD/ICON.PNG" "$BUILD/ICON_256.PNG" "$BUILD/workbuddy.fpk"
+rm -f "$BUILD/manifest" "$BUILD/ICON.PNG" "$BUILD/ICON_256.PNG" "$BUILD/workbuddy.fpk"
 rm -rf "$BUILD/cmd" "$BUILD/config" "$BUILD/wizard"
 
 # 1) 解包 WorkBuddy ---------------------------------------------------------
@@ -235,6 +234,9 @@ RUNTIME_VER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["
 # 4) 运行时补丁 + 符号链接 ---------------------------------------------------
 log "给 runtime/main/server.js 打 OAuth 回调基址补丁"
 python3 "$SCRIPT_DIR/patch_runtime_server.py" "$RUNTIME/main/server.js"
+log "给 agent-harness-server.js 提高出站消息节点上限"
+python3 "$SCRIPT_DIR/patch_runtime_outbound.py" \
+  "$RUNTIME/node_modules/@genie/agent-harness/lib/server/agent-harness-server.js"
 mkdir -p "$RUNTIME/app.asar.unpacked"
 for d in cli resources node_modules main preload renderer native tencent-docs; do
     ln -sfn "../$d" "$RUNTIME/app.asar.unpacked/$d"

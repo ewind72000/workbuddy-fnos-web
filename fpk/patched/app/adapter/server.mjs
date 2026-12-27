@@ -307,6 +307,15 @@ const LOCAL_REQUESTS = new Map([
   // 仅存在于桌面主进程的菜单 / 诊断 hook。
   ['app:setMenuLocale', () => undefined],
   ['mcpApps:recordDiagnosticEvent', () => undefined],
+  // Electron 主进程的应用级能力：Web 端口没有开机自启注册表，
+  // 内置运行时配置保持与桌面默认一致，由守护进程/浏览器自带工具提供。
+  ['app:getAutoLaunchEnabled', () => false],
+  ['app:setAutoLaunchEnabled', () => undefined],
+  ['window:getBundledRuntimeConfig', () => ({
+    enabled: true,
+    tools: { node: true, python: true, gitBash: true, brokeredShell: true },
+  })],
+  ['window:saveBundledRuntimeConfig', () => undefined],
 ]);
 
 function lookupLocalReply(channel) {

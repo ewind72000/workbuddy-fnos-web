@@ -952,6 +952,40 @@
   // ---------------------------------------------------------------------------
   // 11. Assemble modules and expose the preload-compatible globals
   // ---------------------------------------------------------------------------
+  // The renderer rewrites some remote https images to `wb-cover://cover/?u=...`
+  // when it believes it is running in the desktop app. Browsers cannot load
+  // that custom scheme, so unwrap it back to the original https URL in time.
+  function installCoverUrlBridge() {
+    function rewriteCoverUrl(value) {
+      if (typeof value !== 'string' || !value.startsWith('wb-cover://cover/?u=')) return value;
+      try {
+        const decoded = decodeURIComponent(value.slice('wb-cover://cover/?u='.length));
+        return /^https?:\/\//i.test(decoded) ? decoded : value;
+      } catch {
+        return value;
+      }
+    }
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+      if (descriptor && typeof descriptor.set === 'function') {
+        Object.defineProperty(HTMLImageElement.prototype, 'src', {
+          configurable: true,
+          enumerable: descriptor.enumerable,
+          get: descriptor.get,
+          set(value) { descriptor.set.call(this, rewriteCoverUrl(value)); },
+        });
+      }
+      const originalSetAttribute = Element.prototype.setAttribute;
+      Element.prototype.setAttribute = function (name, value) {
+        if (this instanceof HTMLImageElement && String(name).toLowerCase() === 'src') {
+          return originalSetAttribute.call(this, name, rewriteCoverUrl(value));
+        }
+        return originalSetAttribute.call(this, name, value);
+      };
+    } catch {}
+  }
+
+  installCoverUrlBridge();
   installRandomUuidFallback();
 
   const debug = createDebugRecorder();

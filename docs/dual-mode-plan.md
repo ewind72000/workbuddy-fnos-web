@@ -1,6 +1,6 @@
 # WorkBuddy fnOS 原生双模式改造方案（v2）
 
-> 状态：**M0 PoC 部分验证**（2026-12-26）：启动脚本与实测结论见 §11；M1-M4 尚未实施，实际行为以仓库脚本和后续 PoC 结论为准。
+> 状态：**M0–M3 已实施**（2026-12-26，2026-12-27 更新）：M0 PoC/收尾见 §11/§14，M1–M3 见 §12–§15，真机部署与切换见 §16，P1 设置页热修复见 §17；M4 加固与真实账号登录/OAuth 闭环仍待完成。
 > 基线：官方 WorkBuddy 5.11.8、KasmVNC 1.5.2。关联：[通用数据迁移方案](migration-plan.md)。
 
 ## 0. 修订摘要
@@ -298,6 +298,7 @@ Xkasmvnc :30 -geometry 1440x900 -depth 24 \
 1. M1 生命周期、状态机与 gateway 子路径已完成（2026-12-26，见 §12）；M2 的 `ui/config` 双入口、gateway 状态/切换页与切换按钮已完成（见 §13）。未采用 root supervisor：gateway 与 `cmd/main` 同为包用户，面板经 `--control-cmd` 以固定参数 `set-mode web|desktop` 调用 `cmd/main`；若后续需要跨用户控制，再引入只接受枚举的 Unix socket。
 2. M0 收尾进展（2026-12-26，见 §14）：当前 fnOS/Debian 12 包用户（fn-deepseek-harness，uid 953）依赖预检通过（FAIL=0，WARN=1：默认 CDP 端口 9222 已被既有进程占用，部署前停旧版或改端口）；已记录冷启动/切换耗时、稳态 PSS/RSS/CPU 与组件体积。剩余：真实账号登录与 VNC 内浏览器回调闭环、Web/桌面共享登录态全链路（需要真实账号交互，本次未执行）、目标机安装打包后 fpk 确认双入口可见。
 3. M3 已完成（2026-12-26，见 §15）：`build-fpk.sh` 默认双模式打包、`deps.lock.json` 锁定 KasmVNC 1.5.2 与 sha256、`THIRD_PARTY.md`/`COPYRIGHT.md`/`NOTICE`、CI workflow、fixture 自测；真实双模式 fpk 已生成并检查（606,067,874 字节，约 578MiB）。下一步：M0 真实登录闭环与 fnOS 上安装实测 → M4（加固）。
+4. 2026-12-26/27 更新：已通过 App Center 正式安装、迁移旧数据并验证 Web↔桌面双向切换（§16）；设置页 18 项核验与 P1 热修复已完成（§17）。剩余：真实账号登录/OAuth 闭环、应用中心桌面入口展示确认、M4 加固。
 
 ## 11. M0 PoC 实测记录（2026-12-26）
 
@@ -397,13 +398,13 @@ bash scripts/preflight-desktop-deps.sh --kasm-root /tmp/kasm152-extract   --elec
 | KasmVNC 1.5.2 | 2.4MB（.deb）/ 9.2MB（解包） | 解包目录 `/tmp/kasm152-extract` |
 | 官方 Electron 树 `/opt/WorkBuddy` | 1.6GB | `workbuddy` 主二进制 192MB；resources 1.4GB（app.asar 165MB、app.asar.unpacked 599MB、runtime 596MB）；其余为 Chromium 库/数据 |
 
-M3 打包时需对 Electron 资源去重（复用补丁 runtime 的软链/删除重复 app.asar.unpacked）后再出完整双模式 fpk；本次未产出双模式 fpk，不将组件合计当作最终包体积。
+（历史记录）M3 打包时需对 Electron 资源去重（复用补丁 runtime 的软链/删除重复 app.asar.unpacked）后再出完整双模式 fpk；本次未产出双模式 fpk，不将组件合计当作最终包体积。后续已于 2026-12-26 完成双模式 fpk 并真机部署，见 §15.2 / §16。
 
 ### 14.5 仍未完成的 M0 项
 
 - 真实账号登录闭环（VNC 页面内完成登录 + `workbuddy://` OAuth 回调）：需要真实账号凭据并在桌面界面交互，本次未执行。
 - Web/桌面共享登录态全链路验证：依赖上一项真实登录，本次未执行；共享数据目录/软链机制已在 M1 验证。
-- `ui/config` 双入口在 fnOS 应用中心实际可见：需要安装 M3 打包后的 fpk 并打开应用中心确认，本次只验证了配置与 gateway 路由。
+- `ui/config` 桌面入口在 fnOS 应用中心实际可见：2026-12-26 已真机安装并确认新 WorkBuddy 图标/页面可用；应用中心内「桌面」入口的实际展示仍待确认（配置与 gateway 路由已验证）。
 
 ## 15. M3 构建与许可实测记录（2026-12-26）
 
@@ -433,12 +434,12 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 - fpk 结构：`manifest`、`cmd/*`、`config/*`、`config_callback/*`、`app.tgz` 等 22 项；`app.tgz` 内 25,221 项。
 - 组件 apparent size（`du --apparent-size`）：`app/runtime` 754M、`app/electron` 818M、`app/vendor/kasmvnc` 8.5M（`/vol3` 上按 64K 块分配显示的 `du -sh` 偏大，不代表内容大小）。
 - 去重检查：`app/electron/resources/app.asar` 与 `app.asar.unpacked` 在 `app.tgz` 清单中均为 0 条；`electron/resources/runtime/` 10,832 项、`electron/resources/licenses/` 保留、`electron/LICENSE.electron.txt` / `LICENSES.chromium.html` 存在；`electron/workbuddy`、`vendor/kasmvnc/usr/bin/Xkasmvnc`、`vendor/kasmvnc/usr/share/doc/kasmvncserver/copyright`、`runtime/main/server.js`、`adapter/server.mjs`、`gateway/server.mjs`、`ui/images/icon_64.png` 均在 `app.tgz` 中。
-- 未做：真实官方 WorkBuddy `.deb` 输入下的双模式构建（本机无该 deb，等价目录树来自已安装的 `/opt/WorkBuddy`）；`--no-desktop` 真实 deb 构建（仅 fixture 自测覆盖）；在 fnOS 应用中心安装该 fpk 并验证双入口/桌面模式（需目标机操作）。
+- 未做（历史记录）：真实官方 WorkBuddy `.deb` 输入下的双模式构建（当时本机无该 deb，等价目录树来自已安装的 `/opt/WorkBuddy`）；`--no-desktop` 真实 deb 构建（仅 fixture 自测覆盖）；在 fnOS 应用中心安装该 fpk 并验证双入口/桌面模式（需目标机操作）。其中官方 deb 重建、正式安装、桌面模式启动与双向切换已于 2026-12-26/27 完成，见 §16 / §17；`--no-desktop` 真实 deb 构建仍未做。
 
 ### 15.3 未完成 / 后续
 
 - M0 真实账号登录闭环（VNC 内浏览器 OAuth 回调）与 Web/桌面共享登录态全链路；
-- fnOS 目标机安装 M3 fpk 后确认应用中心双入口可见、桌面模式可启动；
+- fnOS 目标机已于 2026-12-26 安装 M3 fpk，桌面模式启动与双向切换已实测（§16）；应用中心「桌面」入口实际展示待确认；
 - M4 加固（GPU 降级、长期运行、升级/回滚演练等，见 §9 风险清单）。
 
 
@@ -449,4 +450,14 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 - **Web 模式**：`main start` 后 28471（gateway）/28472（adapter）/9222（无头 Chromium）就绪；gateway health ready；CDP 打开带 token 的页面并截图，登录态/历史任务/分组/工作区可见。无头 Chromium 需显式 `HOME`/`XDG_*`，已修复。
 - **桌面模式首次失败与修复**：root 运行 `main` 创建的 `var/run` 属主为 root，workbuddy 启动器写 pid 失败导致 Electron 未起；旧清理只按 pidfile，留下 `Xkasmvnc :30` 并过早删除 X lock。已加入运行目录 chown、dbus 以包用户启动、按本实例唯一参数清理、确认 X 退出后再删锁并修复 `xdg_runtime` 变量作用域。
 - **双向切换实测**：web→desktop 成功：`/_wb/health` = `mode":"desktop","phase":"ready"`，仅监听 28471、`127.0.0.1:16080`（KasmVNC）、`127.0.0.1:9222`（Electron CDP），Xkasmvnc/openbox/fcitx5/dbus 均为 workbuddy 且 X30 锁/socket 正常；desktop→web 成功：health = `mode":"web","phase":"ready"`，监听 28471/28472/9222，桌面进程与 `/tmp/.X30-lock`、`/tmp/.X11-unix/X30` 全部清理，无残留。
-- **遗留**：真实账号登录/上传/VNC 内 OAuth 回调与 Web/桌面共享登录态全链路交互回归；应用中心双入口展示；M4 加固。
+- **遗留**：真实账号登录/上传/VNC 内 OAuth 回调与 Web/桌面共享登录态全链路交互回归；应用中心桌面入口展示；M4 加固。
+
+## 17. 设置页核验与 P1 热修复（2026-12-27）
+
+- **设置页全量核验**：18 个设置入口（通用、个人主页、套餐与积分、外观、快捷键、个性化、记忆与进化、智能体、模型、助理、设备连接、对话流、数据导入、数据管理、应用管理、安全中心、关于、获取帮助）均可打开；模型页恢复显示模型列表与辅助任务模型；数据导入恢复显示设备列表；套餐与积分改为提示在新标签页打开官方登录/套餐页的降级方案。
+- **P1 修复**（热修复已上线，并由 `scripts/p1-hotfix-deploy.sh` 固化）：
+  - `adapter/server.mjs`：`LOCAL_REQUESTS` 增加 `app:getAutoLaunchEnabled`（false）、`app:setAutoLaunchEnabled`、`window:getBundledRuntimeConfig`（与桌面默认一致）与 `window:saveBundledRuntimeConfig`。
+  - `adapter/shim.js`：新增 `installCoverUrlBridge()`，把 `wb-cover://cover/?u=...` 还原为原始 https 图片地址；保留套餐 iframe 的 srcdoc 新标签提示方案。
+  - `scripts/patch_runtime_outbound.py` + `build-fpk.sh`：将 `@genie/agent-harness` 出站消息节点上限由 `1e5` 提到 `1e6`，解决 `plugin.getPluginMarketplaces` 的 `Outbound message is too complex`；锚点缺失/重复时显式退出 2。
+- **测试**：`tests/adapter/selftest_adapter_p1.sh` 覆盖语法、LOCAL_REQUESTS、`wb-cover` 桥、outbound 补丁/幂等/错误路径；`tests/build/selftest_build.sh` 的 fixture asar 增加 agent-harness 文件并断言构建后补丁生效。
+- **遗留（非阻塞）**：`ima` 扩展 federated remote 报错（React Router context）、`agent-mail` 重复注册 layout 告警、`plugin.getPluginMarketplaces` 的 outbound 修复需线上复测、真实桌面账号登录/OAuth 回调与共享登录态全链路、M4 加固。

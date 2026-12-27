@@ -16,6 +16,11 @@ FILES = {
         b"function resolveMcpOAuthRedirectBase(env = process.env) { return 'fixture'; }\n"
         b"module.exports = { resolveMcpOAuthRedirectBase };\n"
     ),
+    "node_modules/@genie/agent-harness/lib/server/agent-harness-server.js": (
+        b"// fixture agent-harness server\n"
+        b"function validateOutboundMessage(n, e) { const s=Math.min(1e5,e); return s; }\n"
+        b"module.exports = { validateOutboundMessage };\n"
+    ),
 }
 
 

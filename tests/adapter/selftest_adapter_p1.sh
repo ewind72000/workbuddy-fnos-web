@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# workbuddy-fnos-web 项目原创实现，以 MIT 许可发布。
+#
+# P1 适配层热修复自测（无需 WorkBuddy runtime/root/真实浏览器）：
+#   - adapter/server.mjs 与 shim.js 语法检查
+#   - LOCAL_REQUESTS 中桌面本地 RPC 默认应答存在
+#   - shim 的 wb-cover:// 还原桥存在
+#   - scripts/patch_runtime_outbound.py 的补丁、幂等与错误路径
+#
+# 用法：bash tests/adapter/selftest_adapter_p1.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+NODE="${NODE:-node}"
+ADAPTER="$ROOT/fpk/patched/app/adapter"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/wb-adapter-p1-selftest.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+"$NODE" --check "$ADAPTER/server.mjs" || fail "server.mjs 语法错误"
+"$NODE" --check "$ADAPTER/shim.js" || fail "shim.js 语法错误"
+for needle in \
+    "app:getAutoLaunchEnabled" \
+    "app:setAutoLaunchEnabled" \
+    "window:getBundledRuntimeConfig" \
+    "window:saveBundledRuntimeConfig"; do
+    grep -q "$needle" "$ADAPTER/server.mjs" || fail "LOCAL_REQUESTS 缺少 $needle"
+done
+grep -q "installCoverUrlBridge" "$ADAPTER/shim.js" || fail "shim 缺少 installCoverUrlBridge"
+grep -q "wb-cover://cover/?u=" "$ADAPTER/shim.js" || fail "shim 缺少 wb-cover 还原"
+
+PATCHER="$ROOT/scripts/patch_runtime_outbound.py"
+cat > "$TMP/ahs.js" <<'EOF'
+function validateOutboundMessage(n, e) { const s=Math.min(1e5,e); return s; }
+EOF
+python3 "$PATCHER" "$TMP/ahs.js" >/dev/null
+grep -q 's=Math.min(1e6,e)' "$TMP/ahs.js" || fail "outbound 补丁未生效"
+python3 "$PATCHER" "$TMP/ahs.js" >/dev/null || fail "outbound 补丁幂等重跑失败"
+
+echo 'no anchor' > "$TMP/bad.js"
+if python3 "$PATCHER" "$TMP/bad.js" >/dev/null 2>&1; then fail "缺少锚点应失败"; fi
+echo 'const s=Math.min(1e5,e); const s=Math.min(1e5,e);' > "$TMP/dup.js"
+if python3 "$PATCHER" "$TMP/dup.js" >/dev/null 2>&1; then fail "重复锚点应失败"; fi
+
+echo "全部通过（adapter P1 自测）"

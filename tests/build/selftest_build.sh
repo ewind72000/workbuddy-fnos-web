@@ -106,6 +106,8 @@ grep -q "__wbOAuthBase" "$A/runtime/main/server.js" || fail "runtime OAuth 补�
 [ -f "$A/vendor/kasmvnc/usr/share/kasmvnc/www/index.html" ] || fail "缺少 KasmVNC www"
 [ -f "$A/vendor/kasmvnc/usr/share/doc/kasmvncserver/copyright" ] || fail "缺少 KasmVNC 许可文件"
 [ -f "$A/adapter/server.mjs" ] && [ -f "$A/gateway/server.mjs" ] || fail "缺少 adapter/gateway"
+grep -q 's=Math.min(1e6,e)' "$A/runtime/node_modules/@genie/agent-harness/lib/server/agent-harness-server.js" \
+    || fail "runtime agent-harness outbound 节点上限补丁未应用"
 tar -tzf "$out1" > "$TMP/list1.txt"
 grep -qx 'manifest' "$TMP/list1.txt" || fail "fpk 缺少 manifest"
 grep -qx 'app/runtime/main/server.js' "$TMP/list1.txt" || fail "fpk 缺少 runtime"
