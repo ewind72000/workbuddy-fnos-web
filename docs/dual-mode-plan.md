@@ -470,3 +470,10 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 - **构建产物**（2026-12-27 14:26）：`dist/workbuddy-5.11.8-x86.fpk`，606,117,172 字节，sha256 `82bd927badc25a9c6a97265a3dd6e4a1edf3a7fded88528ab83803d8835e08ff`，manifest checksum `4d4181a5eee0b702f7476670412cfcf7`。
 - **构建注意**：`TMPDIR` 不能指向 `--work`（默认 `build/`）内部，否则 `fnpack build` 会把 build 目录递归复制进自己的临时目录并耗尽磁盘；`build-fpk.sh` 现已检测并拒绝这种用法。构建用 `TMPDIR="$PWD/tmp-fnpack"`（位于 build 之外）。
 - **生产部署**：需 root 运行 `bash scripts/p1-hotfix-deploy.sh`（会备份 adapter/shim/renderer 并重启应用）或由 App Center 安装新 fpk；部署前生产 renderer 仍是未打补丁版本。
+## 19. P4 补充修复：ima fallback grant 缓存与 lexiang iframe 分支（2026-12-27）
+
+- **ima `Extension Local RPC fallback grant is invalid`**：`createExtensionInvokeRouter` 的 `g`（按 extensionId 的 fallback 缓存）在 5 分钟 `until` 内会一直复用旧 `fallbackToken`，不会重新 `resolveEntry`；daemon 清理该扩展 grant 后，UI 报 `Extension Local RPC fallback grant is invalid`，点重试仍发旧 token。`patch_runtime_renderer.py` 现将缓存路径的 `invokeHostFallback` 包在 try/catch 中：错误（或 cause）为 `PERMISSION_DENIED` / `EXTENSION_CONTEXT_STALE` / `fallback grant is (invalid|stale)` 时 `g.delete(e)` 并回落到重新 `resolveEntry` 再试；其他错误照常抛出。
+- **lexiang 打开空白**：`lexiang-VccNwh7W.js` 仅在 `getProductConfiguration?.()?.privateHost?.lexiangHost` 非空时将 `u=!!c` 置真并走 `<webview>` 分支；普通浏览器（本 Web 适配层定义了 `window.__wbInvoke`）没有 `<webview>`，于是白屏。现仅当 `typeof window.__wbInvoke !== 'function'`（Electron 桌面）时接受 `lexiangHost`，Web 下回落到同一组件已有的 `<iframe>` 分支（`useLexiangHostBridge` 已原生支持 iframe 的 `postMessage` 桥）。
+- **验证**：临时副本上执行补丁、`node --input-type=module --check` 通过；`tests/adapter/selftest_adapter_p1.sh` 通过（fixture 覆盖两个新锚点与幂等）。补丁后的 `.wb-orig` 备份仍保留。
+- **构建产物**（2026-12-27 16:54）：`dist/workbuddy-5.11.8-x86.fpk`，606,145,583 字节，sha256 `d3a56da512d3a4cbb1e4870ba5fd4c0bda1970b30455201887a07588bfdc1369`，manifest checksum `cf16ba1901b50d07c962795a47335986`；`p1-hotfix-deploy.sh` 同步备份/修正 lexiang chunk 属主。
+- **状态**：仍需 root 执行 `bash scripts/p1-hotfix-deploy.sh`（或安装新构建 fpk）后才能在生产验证；生产当前运行的是上一版 renderer（仅 Router 补丁）。

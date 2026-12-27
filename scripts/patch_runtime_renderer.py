@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""修复资料库隐藏 keep-alive 挂载 ima 扩展时的 useLocation 崩溃。
+"""修补 WorkBuddy Web 运行时 renderer 的两个兼容问题：
+1) 资料库隐藏 keep-alive 挂载 ima 扩展时的 useLocation 崩溃；
+2) ima 扩展 fallback grant 失效后 renderer 仍缓存旧 token 的问题；
+3) 普通浏览器里 lexiang 页面误走 <webview> 分支导致空白的问题。
 
 WorkBuddy 资料库应用（library remote）会在后台预载已连接连接器对应的扩展，
 其中一个按钮是被渲染为隐藏 <wb-extension> 的 ima。该隐藏挂载点位于
@@ -34,6 +37,31 @@ RENDER_ANCHOR = "a(_.component,d??{})"
 RENDER_PATCH = (
     "a(__wbEnsureExtensionRouter,null,a(_.component,d??{}))"
 )
+ROUTER_ANCHOR = (
+    "let d=g.get(e);if(d){if(d.until>o()){if(!methodsSupport(d.allowedMethods,e,t))"
+    "throw new f(c.METHOD_UNKNOWN,`Extension Local RPC method is unavailable: ${e}/${t}`);"
+    "return s?.(),checkDemand(),invokeHostFallback(e,t,r,d.fallbackToken,d.fallbackResultVersion,"
+    "void 0,n(l?.diagnostics))}g.delete(e)}"
+)
+ROUTER_PATCH = (
+    "let d=g.get(e);if(d){if(d.until>o()){if(!methodsSupport(d.allowedMethods,e,t))"
+    "throw new f(c.METHOD_UNKNOWN,`Extension Local RPC method is unavailable: ${e}/${t}`);"
+    "try{s?.();checkDemand();return await invokeHostFallback(e,t,r,d.fallbackToken,"
+    "d.fallbackResultVersion,void 0,n(l?.diagnostics))}catch(k){let q=k?.cause??k;"
+    "if(q?.code===`PERMISSION_DENIED`||q?.code===`EXTENSION_CONTEXT_STALE`||"
+    "/fallback grant is (invalid|stale)/i.test(String(q?.message??k?.message??``)))g.delete(e);"
+    "else throw k}}g.delete(e)}"
+)
+ROUTER_MARK = "catch(k){let q=k?.cause??k;if(q?.code===`PERMISSION_DENIED`"
+LEXIANG_ANCHOR = (
+    "let t=(await r.getProductConfiguration?.())?.privateHost?.lexiangHost;"
+    "!e&&t&&l(M(t))"
+)
+LEXIANG_PATCH = (
+    "let t=(await r.getProductConfiguration?.())?.privateHost?.lexiangHost;"
+    "!e&&t&&typeof window.__wbInvoke!==`function`&&l(M(t))"
+)
+LEXIANG_MARK = "typeof window.__wbInvoke!==`function`&&l(M(t))"
 
 
 def find_router_asset(assets: Path):
@@ -65,6 +93,28 @@ def find_host_asset(assets: Path):
     return matches[0][0], matches[0][1], None
 
 
+def find_lexiang_asset(assets: Path):
+    matches = []
+    for path in sorted(assets.glob("lexiang-*.js")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if LEXIANG_ANCHOR in text or LEXIANG_MARK in text:
+            matches.append((path, text))
+    if len(matches) != 1:
+        return None, None, f"lexiang_chunks={[p.name for p, _ in matches]}"
+    return matches[0][0], matches[0][1], None
+
+
+def write_with_backup(path: Path, data: bytes):
+    backup = path.with_suffix(path.suffix + ".wb-orig")
+    if not backup.exists():
+        backup.write_bytes(path.read_bytes())
+    path.write_bytes(data)
+    return backup
+
+
 def main(argv):
     if len(argv) != 2:
         print(__doc__, file=sys.stderr)
@@ -73,44 +123,80 @@ def main(argv):
     if not assets.is_dir():
         print(f"not a directory: {assets}", file=sys.stderr)
         return 1
+
     host_path, host_src, err = find_host_asset(assets)
     if err:
         print(err, file=sys.stderr)
         return 2
-    if IMPORT_MARK in host_src and "__wbEnsureExtensionRouter" in host_src:
-        print(f"already patched: {host_path}")
-        return 0
-    if IMPORT_MARK in host_src:
+    host_patched = IMPORT_MARK in host_src and "__wbEnsureExtensionRouter" in host_src
+    if IMPORT_MARK in host_src and not host_patched:
         print("partially patched host asset; refusing to continue", file=sys.stderr)
         return 2
-    router_name, err = find_router_asset(assets)
+    router_patched = ROUTER_MARK in host_src
+
+    lexiang_path, lexiang_src, err = find_lexiang_asset(assets)
     if err:
         print(err, file=sys.stderr)
         return 2
-    if host_src.count(CLASS_ANCHOR) != 1:
-        print(f"anchor_count(class)={host_src.count(CLASS_ANCHOR)} in {host_path}", file=sys.stderr)
-        return 2
-    if host_src.count(RENDER_ANCHOR) != 1:
-        print(f"anchor_count(render)={host_src.count(RENDER_ANCHOR)} in {host_path}", file=sys.stderr)
-        return 2
-    import_line = (
-        f'import{{C as __wbPatchUseInRouterContext,a as __wbPatchMemoryRouter}}'
-        f'from"./{router_name}";\n'
-    )
-    out = import_line + host_src
-    out = out.replace(CLASS_ANCHOR, WRAPPER + CLASS_ANCHOR, 1)
-    out = out.replace(RENDER_ANCHOR, RENDER_PATCH, 1)
+    lexiang_patched = LEXIANG_MARK in lexiang_src
+
+    if host_patched and router_patched and lexiang_patched:
+        print(f"already patched: {host_path}, {lexiang_path}")
+        return 0
+
+    host_out = host_src
+    router_name = None
+    if host_patched and not router_patched:
+        if host_src.count(ROUTER_ANCHOR) != 1:
+            print(f"anchor_count(router)={host_src.count(ROUTER_ANCHOR)} in {host_path}", file=sys.stderr)
+            return 2
+        host_out = host_src.replace(ROUTER_ANCHOR, ROUTER_PATCH, 1)
+    elif not host_patched:
+        if host_src.count(CLASS_ANCHOR) != 1:
+            print(f"anchor_count(class)={host_src.count(CLASS_ANCHOR)} in {host_path}", file=sys.stderr)
+            return 2
+        if host_src.count(RENDER_ANCHOR) != 1:
+            print(f"anchor_count(render)={host_src.count(RENDER_ANCHOR)} in {host_path}", file=sys.stderr)
+            return 2
+        if ROUTER_MARK not in host_src:
+            if host_src.count(ROUTER_ANCHOR) != 1:
+                print(f"anchor_count(router)={host_src.count(ROUTER_ANCHOR)} in {host_path}", file=sys.stderr)
+                return 2
+        router_name, err = find_router_asset(assets)
+        if err:
+            print(err, file=sys.stderr)
+            return 2
+        import_line = (
+            f'import{{C as __wbPatchUseInRouterContext,a as __wbPatchMemoryRouter}}'
+            f'from"./{router_name}";\n'
+        )
+        host_out = import_line + host_src
+        host_out = host_out.replace(CLASS_ANCHOR, WRAPPER + CLASS_ANCHOR, 1)
+        host_out = host_out.replace(RENDER_ANCHOR, RENDER_PATCH, 1)
+        if ROUTER_MARK not in host_out:
+            host_out = host_out.replace(ROUTER_ANCHOR, ROUTER_PATCH, 1)
+
+    lexiang_out = lexiang_src
+    if not lexiang_patched:
+        if lexiang_src.count(LEXIANG_ANCHOR) != 1:
+            print(f"anchor_count(lexiang)={lexiang_src.count(LEXIANG_ANCHOR)} in {lexiang_path}", file=sys.stderr)
+            return 2
+        lexiang_out = lexiang_src.replace(LEXIANG_ANCHOR, LEXIANG_PATCH, 1)
+
     try:
-        backup = host_path.with_suffix(host_path.suffix + ".wb-orig")
-        if not backup.exists():
-            backup.write_bytes(host_path.read_bytes())
-        host_path.write_text(out, encoding="utf-8")
+        if host_out != host_src:
+            backup = write_with_backup(host_path, host_out.encode("utf-8"))
+            print(f"patched {host_path}: bytes {len(host_src)} -> {len(host_out)} (router chunk {router_name})")
+            print("sha256", hashlib.sha256(host_out.encode("utf-8")).hexdigest())
+            print(f"backup {backup}")
+        if not lexiang_patched:
+            backup = write_with_backup(lexiang_path, lexiang_out.encode("utf-8"))
+            print(f"patched {lexiang_path}: bytes {len(lexiang_src)} -> {len(lexiang_out)}")
+            print("sha256", hashlib.sha256(lexiang_out.encode("utf-8")).hexdigest())
+            print(f"backup {backup}")
     except OSError as exc:
-        print(f"cannot write {host_path}: {exc}", file=sys.stderr)
+        print(f"cannot write renderer assets: {exc}", file=sys.stderr)
         return 1
-    print(f"patched {host_path}: bytes {len(host_src)} -> {len(out)} (router chunk {router_name})")
-    print("sha256", hashlib.sha256(out.encode("utf-8")).hexdigest())
-    print(f"backup {backup}")
     return 0
 
 

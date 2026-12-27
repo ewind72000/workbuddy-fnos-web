@@ -24,6 +24,7 @@ cp -a "$ADAPTER_DIR/server.mjs" "$BACKUP/server.mjs"
 cp -a "$ADAPTER_DIR/shim.js" "$BACKUP/shim.js"
 cp -a "$RUNTIME_AHS" "$BACKUP/agent-harness-server.js"
 cp -a "$RENDERER_DIR"/renderer-*.js "$BACKUP/" 2>/dev/null || true
+cp -a "$RENDERER_DIR"/lexiang-*.js "$BACKUP/" 2>/dev/null || true
 echo "备份完成: $BACKUP"
 
 install -m 0664 -o workbuddy -g workbuddy "$REPO/fpk/patched/app/adapter/server.mjs" "$ADAPTER_DIR/server.mjs"
@@ -31,7 +32,7 @@ install -m 0664 -o workbuddy -g workbuddy "$REPO/fpk/patched/app/adapter/shim.js
 python3 "$REPO/scripts/patch_runtime_outbound.py" "$RUNTIME_AHS"
 chown workbuddy:workbuddy "$RUNTIME_AHS" 2>/dev/null || true
 python3 "$REPO/scripts/patch_runtime_renderer.py" "$RENDERER_DIR"
-chown workbuddy:workbuddy "$RENDERER_DIR"/renderer-*.js 2>/dev/null || true
+chown workbuddy:workbuddy "$RENDERER_DIR"/renderer-*.js "$RENDERER_DIR"/lexiang-*.js 2>/dev/null || true
 
 echo "已更新 adapter/server.mjs、adapter/shim.js、agent-harness-server.js，重启应用…"
 "$CLI" stop workbuddy >/dev/null 2>&1 || true

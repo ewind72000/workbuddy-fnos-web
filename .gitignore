@@ -16,3 +16,4 @@ __pycache__/
 
 # 本地依赖缓存
 deb-cache/
+/tmp-fnpack/
