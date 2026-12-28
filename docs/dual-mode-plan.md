@@ -518,3 +518,12 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
   - `tests/adapter/selftest_adapter_p1.sh`：新增 `_wb/diag` 路由、`window.__wbDiag`、toast fixture 断言；`bash tests/adapter/selftest_adapter_p1.sh` 全部通过。
   - `scripts/p1-hotfix-deploy.sh`：备份 `toast-manage-*.js`；health 通过后提示 `grep frontend-diag /vol2/@appdata/workbuddy/logs/adapter.log`。
 - **部署与下一步**：需用户 root 执行 `bash scripts/p1-hotfix-deploy.sh`（会重启 WorkBuddy 应用）。之后在手机端复现报错，读取 `adapter.log` 中 `frontend-diag` 条目即可得到报错原文、调用栈与最近点击轨迹，再据此修复根因。
+
+## 24. 手机端会话内容骨架/运行记录点击无反应修复（2026-12-28）
+
+- **现象**（2026-12-28 09:52）：手机 Web 模式下会话列表的单独会话可以点开，但进入后一直骨架无数据；定时任务「运行记录」中的会话点击「没有反应」。
+- **根因 1（历史找不到）**：2026-12-26 路径改写只把 DB `sessions.cwd` 改到 `/vol2/...` 新路径，`projects/` 历史目录名仍按旧 cwd 压缩（`home-ewind72000-WorkBuddy-…`）。daemon 的 `resolveWorkspaceProjectKeyCandidates()` 按新 cwd 算 `vol2-@appdata-workbuddy-workspace-WorkBuddy-…`，在 `projects/` 下找不到会话 jsonl（daemon.log 记 `history-missing`），前端渲染层只拿到空会话；`conversations:get` 本身成功，所以界面不报错。同类状态也解释了运行记录点开后主区空白。
+- **修复 1**：新增 `scripts/fix-projects-legacy-links.py`，按 `project_key(cwd)=cwd.replace("/","-").lstrip("-")` 计算期望目录，把旧目录中的 `<sid>.jsonl` 与 `<sid>/` 子树以硬链接补到期望目录（只增不改/不覆盖/幂等；`--apply` 需 root；多源默认跳过，`--ambiguous newest|oldest|largest` 取舍；`--include-deleted` 可选）。dry-run：551 会话，已在位 15，待补 503（含 1 多源 `511add72`、12 无源、20 已删除），将新建 459 目录、5801 硬链接。已在真实生产副本与合成数据上验证脚本逻辑与幂等。
+- **根因 2（窄屏抽屉遮挡）**：运行记录详情面板在手机（≤640px）下是覆盖主区的全屏抽屉（`layout-window-frame__aside is-window is-drawer`），点击记录后路由已跳到会话、主区在背后渲染，但抽屉仍盖住全部内容，用户观感为「点击没反应」；点击时调用的 `AutomationRunsDetailPanel` 还会 `c.detail.open(...)`，路由带 `automationId&recordId` 时 `AutomationRouteProvider` 的 effect 还会自动重开抽屉。
+- **修复 2**：`scripts/patch_runtime_renderer.py` 新增第 7 个补丁（`common-*.js`）：窄屏且非 artifact 详情时点击记录改为 `l.close()`（关闭抽屉）后 `a('/conversation/<id>')`；窄屏下 `AutomationRouteProvider` 的自动打开 effect 加 `window.innerWidth>640` 守卫。补丁锚点各 1 次命中，生产资产副本验证 6666759→6666821 字节、`node --check` 通过、重复运行幂等。
+- **部署**：`scripts/p1-hotfix-deploy.sh` 备份新增 `common-*.js`；新增 `scripts/p2-hotfix-deploy.sh`（root）：先 `fix-projects-legacy-links.py --apply`，再执行 P1 热修复（含重启应用），需用户执行。自测 `tests/adapter/selftest_adapter_p1.sh` 增加 common fixture 断言并通过。

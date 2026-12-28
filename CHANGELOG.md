@@ -11,6 +11,8 @@
 - 修复 Web 模式下「发现 → 乐享知识库」点击「立即前往授权」后空白：授权页组件 `AuthGuide` 原使用 Electron `<webview>`，普通浏览器不存在该元素。`scripts/patch_runtime_renderer.py` 新增唯一锚点补丁，在 Web 适配层（`window.__wbWebAdapter` 为真）改用 `<iframe>`，桌面 Electron 保持 `<webview>`；`p1-hotfix-deploy.sh` 备份 `auth-*.js`，自测补充对应断言与幂等验证。另：`发现 → ima` 在普通浏览器中因 ima 远端页按 `navigator.userAgent` 选择宿主桥（仅 UA 含 `WorkBuddy`/`LearnBuddy` 时启用免登），只能点击面板内「立即登录」使用 ima 自身扫码登录；Web/桌面共用 UA 的方案不适用，详见 `docs/dual-mode-plan.md` §22。
 - 诊断补丁（临时，定位手机端 `t.list is not a function`）：`shim.js` 新增 `window.__wbDiag` 前端上报（window error / unhandledrejection / console.error / 最近点击轨迹），`adapter/server.mjs` 新增 `POST /_wb/diag` 将上报写入 `adapter.log`（`frontend-diag` 前缀）并给渲染静态资源响应加 `Cache-Control: no-cache`；`scripts/patch_runtime_renderer.py` 新增 toast 诊断补丁（`toast.error` 调用时上报 message+stack）。`p1-hotfix-deploy.sh` 备份 `toast-manage-*.js` 并在成功后提示日志查看命令。详见 `docs/dual-mode-plan.md` §23。
 
+- 修复会话能打开但内容一直是骨架、定时任务运行记录点开会话「没反应」（2026-12-28）：路径改写把 `sessions.cwd` 迁到 `/vol2/...` 新路径，但 `projects/` 历史目录名仍按旧 cwd 压缩（如 `home-ewind72000-WorkBuddy-…`），daemon 按新 cwd 找不到会话 jsonl（`history-missing`），且窄屏（≤640px）下运行记录详情抽屉会全屏盖住主区。新增 `scripts/fix-projects-legacy-links.py`（默认 dry-run，`--apply` 仅硬链接新增、不动旧数据）按 `sessions.cwd` 补齐期望项目目录；`scripts/patch_runtime_renderer.py` 新增窄屏补丁：点击运行记录条目直接关闭抽屉、路由到会话后不再自动重开抽屉；新增 `scripts/p2-hotfix-deploy.sh`（root，先补历史再跑 P1 热修复）。自测在 `tests/adapter/selftest_adapter_p1.sh` 补充 fixture 与断言。
+
 ## v5.11.8 — 2026-12-26
 
 首个公开版本，适配 WorkBuddy **5.11.8**（fnOS 原生 Web 端口）。

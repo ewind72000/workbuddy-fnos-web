@@ -51,7 +51,7 @@ if python3 "$PATCHER" "$TMP/bad.js" >/dev/null 2>&1; then fail "缺少锚点应�
 echo 'const s=Math.min(1e5,e); const s=Math.min(1e5,e);' > "$TMP/dup.js"
 if python3 "$PATCHER" "$TMP/dup.js" >/dev/null 2>&1; then fail "重复锚点应失败"; fi
 
-# patch_runtime_renderer.py：隐藏 keep-alive 的 Router 兼容补丁 + fallback grant 缓存修复 + lexiang iframe 守卫
+# patch_runtime_renderer.py：隐藏 keep-alive 的 Router 兼容补丁 + fallback grant 缓存修复 + lexiang iframe 守卫 + 窄屏运行记录抽屉补丁
 RPATCH="$ROOT/scripts/patch_runtime_renderer.py"
 mkdir -p "$TMP/assets"
 echo 'export{useInRouterContext as C,MemoryRouter as a};' > "$TMP/assets/dist-test.js"
@@ -68,6 +68,10 @@ EOF
 cat > "$TMP/assets/toast-manage-test.js" <<'EOF'
 export{toast as r};toast.error=(e,t={})=>toast({...t,message:e,type:`error`})
 EOF
+cat > "$TMP/assets/common-test.js" <<'EOF'
+function openRun(){c.detail.open(S?{view:`custom`,conversationId:n,surfaceId:`automation-artifact`,ownerId:`automation-artifact:${r}`,data:{automationId:t,recordId:r,artifactId:S}}:{view:`custom`,conversationId:n,surfaceId:`automation-runs`,ownerId:`automation-runs:${t}`,data:{automationId:t,recordId:r},widthSlot:j0,restoreAfterArtifactsClosed:!0}),a(`/conversation/${encodeURIComponent(n)}${w}`)}
+(0,Q.useEffect)(()=>{j&&o&&h&&g&&y&&w.current!==y&&(w.current=y,i.view.detail.open(S?{view:`custom`,conversationId:e,surfaceId:`automation-artifact`,ownerId:`automation-artifact:${g}`,data:{automationId:h,recordId:g,artifactId:S}}:{view:`custom`,conversationId:e,surfaceId:`automation-runs`,ownerId:`automation-runs:${h}`,data:{automationId:h,recordId:g},restoreAfterArtifactsClosed:!0,widthSlot:j0,instant:!0}))},[i,h,e,o,g,y,j,S])
+EOF
 cat > "$TMP/assets/src-test.js" <<'EOF'
 St=(0,Q.useCallback)((e,n)=>{if(ut.current.has(e)){mt(r=>{let i=r[e]??3,a=nextVisibleCount(i,n,3);return i===a?r:{...r,[e]:a}});return}gt(r=>{
 for(let n of e)ut.current.has(n)||r[n]===void 0||(delete r[n],persistGroupVisibleCount(n,5),i=!0)
@@ -81,6 +85,8 @@ grep -Fq 'createElement(window.__wbWebAdapter?`iframe`:`webview`)' "$TMP/assets/
 grep -q 'window.__wbDiag&&window.__wbDiag(`toast.error`' "$TMP/assets/toast-manage-test.js" || fail "toast 诊断补丁未生效"
 grep -Fq 'if(!fn&&ut.current.has(e)){mt(r=>{let i=r[e]??3' "$TMP/assets/src-test.js" || fail "定时任务分组 show-more 补丁未生效"
 grep -Fq 'for(let n of e)(!fn&&ut.current.has(n))||r[n]===void 0||(' "$TMP/assets/src-test.js" || fail "定时任务分组 collapse 补丁未生效"
+grep -Fq 'window.innerWidth<=640&&!S?l.close():c.detail.open(' "$TMP/assets/common-test.js" || fail "窄屏运行记录抽屉关闭补丁未生效"
+grep -Fq 'window.innerWidth>640&&(w.current=y,i.view.detail.open(S?' "$TMP/assets/common-test.js" || fail "窄屏运行记录路由自动打开守卫未生效"
 python3 "$RPATCH" "$TMP/assets" >/dev/null || fail "renderer 补丁幂等重跑失败"
 mkdir -p "$TMP/bad-assets"
 echo 'export{useInRouterContext as C,MemoryRouter as a};' > "$TMP/bad-assets/dist-test.js"

@@ -9,7 +9,11 @@
    点击「立即前往授权」后主区域空白的问题：Web 适配层（window.__wbWebAdapter）
    下改用 iframe，Electron 桌面模式仍保持 <webview>。
 6) 诊断补丁（临时）：toast.error 调用时向 /_wb/diag 上报 message 与调用栈，
-    用于定位只在用户设备上出现的渲染层报错（如 t.list is not a function）。
+    用于定位只在用户设备上出现的渲染层报错（如 t.list is not a function）；
+7) 窄屏（手机 Web，≤640px）点击定时任务「运行记录」里的会话条目时，不再
+   打开/保留全屏的运行记录抽屉：否则路由切到会话后抽屉仍盖住主区，用户看到
+   「点击没反应」。窄屏点击条目直接关闭抽屉，由路由定位到会话；桌面端保持
+   原抽屉行为。
 
 WorkBuddy 资料库应用（library remote）会在后台预载已连接连接器对应的扩展，
 其中一个按钮是被渲染为隐藏 <wb-extension> 的 ima。该隐藏挂载点位于
@@ -98,6 +102,25 @@ TOAST_PATCH = (
     "return toast({...t,message:e,type:`error`})}"
 )
 TOAST_MARK = "window.__wbDiag&&window.__wbDiag(`toast.error`"
+MOBILE_RUNS_ANCHOR = (
+    "c.detail.open(S?{view:`custom`,conversationId:n,surfaceId:`automation-artifact`,"
+    "ownerId:`automation-artifact:${r}`,data:{automationId:t,recordId:r,artifactId:S}}:"
+    "{view:`custom`,conversationId:n,surfaceId:`automation-runs`,ownerId:`automation-runs:${t}`,"
+    "data:{automationId:t,recordId:r},widthSlot:j0,restoreAfterArtifactsClosed:!0}),"
+    "a(`/conversation/${encodeURIComponent(n)}${w}`)"
+)
+MOBILE_RUNS_PATCH = (
+    "(window.innerWidth<=640&&!S?l.close():c.detail.open(S?{view:`custom`,"
+    "conversationId:n,surfaceId:`automation-artifact`,ownerId:`automation-artifact:${r}`,"
+    "data:{automationId:t,recordId:r,artifactId:S}}:{view:`custom`,conversationId:n,"
+    "surfaceId:`automation-runs`,ownerId:`automation-runs:${t}`,data:{automationId:t,"
+    "recordId:r},widthSlot:j0,restoreAfterArtifactsClosed:!0})),"
+    "a(`/conversation/${encodeURIComponent(n)}${w}`)"
+)
+MOBILE_RUNS_MARK = "window.innerWidth<=640&&!S?l.close():c.detail.open("
+MOBILE_ROUTE_ANCHOR = "w.current!==y&&(w.current=y,i.view.detail.open(S?"
+MOBILE_ROUTE_PATCH = "w.current!==y&&window.innerWidth>640&&(w.current=y,i.view.detail.open(S?"
+MOBILE_ROUTE_MARK = "w.current!==y&&window.innerWidth>640&&(w.current=y,i.view.detail.open(S?"
 
 
 def find_router_asset(assets: Path):
@@ -185,6 +208,21 @@ def find_toast_asset(assets: Path):
     return matches[0][0], matches[0][1], None
 
 
+def find_common_asset(assets: Path):
+    matches = []
+    for path in sorted(assets.glob("common-*.js")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if (MOBILE_RUNS_ANCHOR in text or MOBILE_RUNS_MARK in text
+                or MOBILE_ROUTE_ANCHOR in text or MOBILE_ROUTE_MARK in text):
+            matches.append((path, text))
+    if len(matches) != 1:
+        return None, None, f"common_chunks={[p.name for p, _ in matches]}"
+    return matches[0][0], matches[0][1], None
+
+
 def write_with_backup(path: Path, data: bytes):
     backup = path.with_suffix(path.suffix + ".wb-orig")
     if not backup.exists():
@@ -235,8 +273,17 @@ def main(argv):
         print(err, file=sys.stderr)
         return 2
     toast_patched = TOAST_MARK in toast_src
-    if host_patched and router_patched and lexiang_patched and flat_patched and auth_patched and toast_patched:
-        print(f"already patched: {host_path}, {lexiang_path}, {flat_path}, {auth_path}, {toast_path}")
+    common_path, common_src, err = find_common_asset(assets)
+    if err:
+        print(err, file=sys.stderr)
+        return 2
+    mobile_runs_patched = MOBILE_RUNS_MARK in common_src
+    mobile_route_patched = MOBILE_ROUTE_MARK in common_src
+    mobile_patched = mobile_runs_patched and mobile_route_patched
+    if (host_patched and router_patched and lexiang_patched and flat_patched
+            and auth_patched and toast_patched and mobile_patched):
+        print(f"already patched: {host_path}, {lexiang_path}, {flat_path}, "
+              f"{auth_path}, {toast_path}, {common_path}")
         return 0
 
     host_out = host_src
@@ -304,6 +351,20 @@ def main(argv):
             return 2
         toast_out = toast_src.replace(TOAST_ANCHOR, TOAST_PATCH, 1)
 
+    common_out = common_src
+    if not mobile_runs_patched:
+        if common_src.count(MOBILE_RUNS_ANCHOR) != 1:
+            print(f"anchor_count(mobile_runs)={common_src.count(MOBILE_RUNS_ANCHOR)} in {common_path}",
+                  file=sys.stderr)
+            return 2
+        common_out = common_out.replace(MOBILE_RUNS_ANCHOR, MOBILE_RUNS_PATCH, 1)
+    if not mobile_route_patched:
+        if common_out.count(MOBILE_ROUTE_ANCHOR) != 1:
+            print(f"anchor_count(mobile_route)={common_out.count(MOBILE_ROUTE_ANCHOR)} in {common_path}",
+                  file=sys.stderr)
+            return 2
+        common_out = common_out.replace(MOBILE_ROUTE_ANCHOR, MOBILE_ROUTE_PATCH, 1)
+
     try:
         if host_out != host_src:
             backup = write_with_backup(host_path, host_out.encode("utf-8"))
@@ -329,6 +390,11 @@ def main(argv):
             backup = write_with_backup(toast_path, toast_out.encode("utf-8"))
             print(f"patched {toast_path}: bytes {len(toast_src)} -> {len(toast_out)}")
             print("sha256", hashlib.sha256(toast_out.encode("utf-8")).hexdigest())
+            print(f"backup {backup}")
+        if not mobile_patched:
+            backup = write_with_backup(common_path, common_out.encode("utf-8"))
+            print(f"patched {common_path}: bytes {len(common_src)} -> {len(common_out)}")
+            print("sha256", hashlib.sha256(common_out.encode("utf-8")).hexdigest())
             print(f"backup {backup}")
     except OSError as exc:
         print(f"cannot write renderer assets: {exc}", file=sys.stderr)
