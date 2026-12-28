@@ -69,18 +69,26 @@ if python3 "$PATCHER" "$TMP/bad.js" >/dev/null 2>&1; then fail "缺少锚点应�
 echo 'const s=Math.min(1e5,e); const s=Math.min(1e5,e);' > "$TMP/dup.js"
 if python3 "$PATCHER" "$TMP/dup.js" >/dev/null 2>&1; then fail "重复锚点应失败"; fi
 
-# patch_runtime_sandbox_center.py：daemon→CLI 透传 START_MODE（两处补丁点）+ 幂等 + 错误路径
+# patch_runtime_sandbox_center.py：daemon 级 sandbox-center 装配 + START_MODE 透传 + 幂等 + 错误路径
 SPATCH="$ROOT/scripts/patch_runtime_sandbox_center.py"
 mkdir -p "$TMP/sandbox-main"
 cat > "$TMP/sandbox-main/sidecar-manager.js" <<'EOF'
 function g(a,s){copyProcessEnv(a,s,[...W,`SANDBOX_CENTER_IPC_ADDRESS`,`OTEL_LOG_RAW_API_BODIES`]);}
+function g2(a,s){for(let e of[...W,`SANDBOX_CENTER_IPC_ADDRESS`]){let t=process.env[e];t&&(s[e]=t)}}
 EOF
 cat > "$TMP/sandbox-main/server.js" <<'EOF'
 function h(n,i){for(let e of[...R._,`OTEL_LOG_RAW_API_BODIES`]){let t=n[e];t&&(i[e]=t)}}
 EOF
+cat > "$TMP/sandbox-main/daemon-app-server-main.js" <<'EOF'
+function boot(){let I=he.t(Te,{database:F,getColorScheme:()=>C.window.getColorScheme()});initLocalModelRegistry();}
+async function stop(){D.disposeMigrationRuntimeHandlers?.(),D.hostPowerEvents?.dispose(),D.productRouteSubscription?.dispose(),D.editorSdkSandboxPolicySubscription?.dispose(),await D.pacRpc?.close()}
+EOF
 python3 "$SPATCH" "$TMP/sandbox-main" >/dev/null || fail "sandbox-center 补丁失败"
-grep -q 'SANDBOX_CENTER_IPC_ADDRESS`,`CODEBUDDY_SANDBOX_CENTER_START_MODE`' "$TMP/sandbox-main/sidecar-manager.js" || fail "sidecar-manager START_MODE 透传未生效"
-grep -q 'CODEBUDDY_SANDBOX_CENTER_START_MODE`,`OTEL_LOG_RAW_API_BODIES`' "$TMP/sandbox-main/server.js" || fail "server START_MODE 透传未生效"
+grep -q 'SANDBOX_CENTER_IPC_ADDRESS`,`SANDBOX_CENTER_UID`,`CODEBUDDY_SANDBOX_CENTER_START_MODE`' "$TMP/sandbox-main/sidecar-manager.js" || fail "sidecar-manager sandbox 环境透传未生效"
+grep -q 'SANDBOX_CENTER_IPC_ADDRESS`,`SANDBOX_CENTER_UID`,`CODEBUDDY_SANDBOX_CENTER_START_MODE`,`OTEL_LOG_RAW_API_BODIES`' "$TMP/sandbox-main/server.js" || fail "server sandbox 环境透传未生效"
+grep -Fq 'D.sandboxCenter={service:c' "$TMP/sandbox-main/daemon-app-server-main.js" || fail "daemon 级 sandbox-center 装配未注入"
+grep -Fq 'I.authService?.onStateChanged?.(()=>sync())' "$TMP/sandbox-main/daemon-app-server-main.js" || fail "daemon 未订阅登录态变化"
+grep -Fq 'D.sandboxCenter?.dispose?.()' "$TMP/sandbox-main/daemon-app-server-main.js" || fail "daemon 关闭时未清理 sandbox-center"
 python3 "$SPATCH" "$TMP/sandbox-main" >/dev/null || fail "sandbox-center 补丁幂等重跑失败"
 mkdir -p "$TMP/sandbox-bad"
 echo 'no anchor' > "$TMP/sandbox-bad/sidecar-manager.js"
@@ -89,6 +97,12 @@ if python3 "$SPATCH" "$TMP/sandbox-bad" >/dev/null 2>&1; then fail "sandbox-cent
 echo 'copyProcessEnv(a,s,[...W,`SANDBOX_CENTER_IPC_ADDRESS`,`OTEL_LOG_RAW_API_BODIES`]);copyProcessEnv(a,s,[...W,`SANDBOX_CENTER_IPC_ADDRESS`,`OTEL_LOG_RAW_API_BODIES`]);' > "$TMP/sandbox-bad/sidecar-manager.js"
 echo 'for(let e of[...R._,`OTEL_LOG_RAW_API_BODIES`]){let t=n[e];t&&(i[e]=t)}' > "$TMP/sandbox-bad/server.js"
 if python3 "$SPATCH" "$TMP/sandbox-bad" >/dev/null 2>&1; then fail "sandbox-center 重复锚点应失败"; fi
+mkdir -p "$TMP/sandbox-bad-daemon"
+echo 'copyProcessEnv(a,s,[...W,`SANDBOX_CENTER_IPC_ADDRESS`,`OTEL_LOG_RAW_API_BODIES`]);' > "$TMP/sandbox-bad-daemon/sidecar-manager.js"
+echo 'for(let e of[...W,`SANDBOX_CENTER_IPC_ADDRESS`]){let t=process.env[e];t&&(s[e]=t)}' >> "$TMP/sandbox-bad-daemon/sidecar-manager.js"
+echo 'for(let e of[...R._,`OTEL_LOG_RAW_API_BODIES`]){let t=n[e];t&&(i[e]=t)}' > "$TMP/sandbox-bad-daemon/server.js"
+echo 'no anchor' > "$TMP/sandbox-bad-daemon/daemon-app-server-main.js"
+if python3 "$SPATCH" "$TMP/sandbox-bad-daemon" >/dev/null 2>&1; then fail "daemon 入口缺锚点应失败"; fi
 
 # patch_runtime_renderer.py：隐藏 keep-alive 的 Router 兼容补丁 + fallback grant 缓存修复 + lexiang iframe 守卫 + 窄屏运行记录抽屉补丁
 RPATCH="$ROOT/scripts/patch_runtime_renderer.py"

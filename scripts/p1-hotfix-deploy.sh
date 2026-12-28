@@ -28,6 +28,7 @@ cp -a "$ADAPTER_DIR/shim.js" "$BACKUP/shim.js"
 cp -a "$RUNTIME_AHS" "$BACKUP/agent-harness-server.js"
 cp -a "$RUNTIME_MAIN/sidecar-manager.js" "$BACKUP/sidecar-manager.js"
 cp -a "$RUNTIME_MAIN/server.js" "$BACKUP/server.js"
+cp -a "$RUNTIME_MAIN/daemon-app-server-main.js" "$BACKUP/daemon-app-server-main.js"
 cp -a "$BIN_MAIN" "$BACKUP/cmd-main"
 cp -a "$RENDERER_DIR"/renderer-*.js "$BACKUP/" 2>/dev/null || true
 cp -a "$RENDERER_DIR"/lexiang-*.js "$BACKUP/" 2>/dev/null || true
@@ -45,7 +46,7 @@ install -m 0755 -o root -g root "$REPO/fpk/base/cmd/main" "$BIN_MAIN"
 python3 "$REPO/scripts/patch_runtime_outbound.py" "$RUNTIME_AHS"
 chown workbuddy:workbuddy "$RUNTIME_AHS" 2>/dev/null || true
 python3 "$REPO/scripts/patch_runtime_sandbox_center.py" "$RUNTIME_MAIN"
-chown workbuddy:workbuddy "$RUNTIME_MAIN/sidecar-manager.js" "$RUNTIME_MAIN/server.js" 2>/dev/null || true
+chown workbuddy:workbuddy "$RUNTIME_MAIN/sidecar-manager.js" "$RUNTIME_MAIN/server.js" "$RUNTIME_MAIN/daemon-app-server-main.js" 2>/dev/null || true
 python3 "$REPO/scripts/patch_runtime_renderer.py" "$RENDERER_DIR"
 # 补丁脚本 root 运行时可能新建 root 属主的 JS（原子替换）；这会导致 workbuddy 服务
 # 无法读取渲染资源。只回收渲染资源 JS 中属 root 的文件，不触碰其它文件。
