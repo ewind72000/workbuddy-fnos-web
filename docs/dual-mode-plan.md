@@ -549,3 +549,16 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
   - 其他：`window.__workbuddyResourceMonitor` 补齐 `sample()`/`subscribe()` 同形快照（基于 `performance.memory`，不虚报 CPU），使「资源占用」弹窗可挂载；`server.mjs` 在首页 shim 配置中注入 `window.__WB_LOG_DIR__` 供「打开日志目录」使用。
 - **验证**：CDP 9222 真实浏览器（测试脚手架 `/tmp/wb-test-harness.mjs`，控制口 127.0.0.1:9333）实测：搜索按钮打开 global-search 窗口、搜索结果跳转主窗口并聚焦、Esc 关闭；帮助→设置/诊断工具/资源占用/打开日志目录/意见反馈、关于→关于 WorkBuddy/检查更新提示、编辑→全选（textarea 选区 0..11）均通过；`node --check` 通过。
 - **部署**：无新增运行依赖，用户 root 执行 `bash scripts/p1-hotfix-deploy.sh`（覆盖 `server.mjs`/`shim.js` 并重启 WorkBuddy 应用）即可生效。
+
+## 27. 手机端内嵌窗口与第三方应用显示修复（2026-12-28）
+
+- **现象**：在飞牛 App 内置 WebView（约 360 CSS px 宽）中，WorkBuddy 的设置窗口顶部导航仍按桌面双列竖排；「发现 → 乐享知识库」点击「立即前往授权」后页面被裁切；「发现 → ima」只能看到左侧一小部分，登录入口在右侧不可见。
+- **根因**：
+  1. 主壳的移动布局由 `useShellLayoutFacts` 按 600px 断点（24px 回滞）计算，`useMobileLayoutBodyClass` 给 `<body>` 加 `wb-mobile-layout`；设置等独立窗口（`window:settings` bootstrap）不跑该 hook，所以窄屏也停留在桌面布局。
+  2. 运行时给 `.layout-window-frame` 写入行内 `min-width:400px`，在 360/390 视口下溢出，乐享授权 iframe `.lexiang-auth-webview` 被撑到 400px 宽而被裁切。
+  3. `ima.qq.com/open-wikis` 是固定 880px 的桌面页面（容器 `min-width:880px; overflow:hidden`），Web 模式下走 `window.__wbWebAdapter` 的 JSAPI 回退，在约 312–352px 的 iframe 内右侧登录区域不可见且无法横向滚动。
+- **实现（`fpk/patched/app/adapter/shim.js`）**：新增 `installMobileLayoutFixes()`（在 shim 末尾调用）：
+  - 窄屏（`innerWidth < 600`，`>= 624` 退出）同步给 `document.body` 加/移除 `wb-mobile-layout`；注入 `@media (max-width:599.98px){.layout-window-frame{min-width:0!important}}` 去掉主壳内联最小宽度。
+  - 对 `iframe.ima-library-view__iframe`：窄屏按 900px 虚拟宽度渲染，以 `transform: scale(contentWidth/900)` 等比缩放放入父容器 padding 区，高度按同一比例补齐，并用 ResizeObserver + MutationObserver + resize 重算；恢复宽屏时清空内联样式并还原父节点 `position`。不修改第三方源码与桌面模式。
+- **验证**：`node --check` 与 `bash tests/adapter/selftest_adapter_p1.sh` 通过；CDP 移动端实测（360×800、UA 模拟 Android WebView，脚手架 `/tmp/mob-harness.mjs` 控制口 9334、拦截 `/_wb/shim.js` 注入本地 shim）：设置窗口 iframe body 含 `wb-mobile-layout`，`settings-navigation` scrollWidth 1815 / clientWidth 336 横向可滚动，内容正常；ima iframe 虚拟宽 900、scale 0.346667，包围盒 312×706，整页含登录按钮可见；乐享授权引导页自适应，OAuth iframe 为 360×770，Logo/微信登录/其他登录方式完整显示；1200px 宽触发 resize 后主体移动类移除且无 transform。宽屏下打开设置窗口仍为桌面布局（900×680、无移动类）。截图：`/tmp/mob-settings360-final2.png`、`/tmp/mob360-ima-final.png`、`/tmp/mob360-lexauth2.png`。
+- **限制与说明**：ima 为第三方桌面版页面，缩放后字号约为原来的 0.35 倍（页面 viewport 未禁用缩放，可双指放大）；若 ima 官方后续提供自适应版本可移除缩放。乐享已授权后的主内容 iframe 未在已登录状态实测，如其固定宽度溢出再补同类处理。部署：root 执行 `bash scripts/p1-hotfix-deploy.sh`。

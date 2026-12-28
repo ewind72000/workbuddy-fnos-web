@@ -117,6 +117,132 @@
     } catch (e) {}
   }
 
+  // The renderer's mobile layout is driven by the `wb-mobile-layout` body
+  // class, which the main shell adds through its own ResizeObserver.  Child
+  // windows (settings, search, ...) render the same shell but never run that
+  // hook, so on a phone they stay in desktop layout inside a 337px-wide
+  // window.  Also, several desktop-oriented third-party apps (ima library)
+  // are embedded with a fixed ~880px layout and clip their login entry on
+  // narrow screens.  This helper adds the missing mobile class, drops the
+  // shell's hard-coded 400px min-width, and scales fixed-width embedded
+  // iframes to fit the available width.
+  function installMobileLayoutFixes() {
+    try {
+      const MOBILE_BREAKPOINT = 600;
+      const MOBILE_EXIT_BREAKPOINT = 624;
+      const EMBEDDED_SELECTOR = 'iframe.ima-library-view__iframe';
+      const EMBEDDED_VIRTUAL_WIDTH = 900;
+
+      // 1) Remove the shell's inline `min-width: 400px` on narrow windows.
+      const style = document.createElement('style');
+      style.id = 'wb-mobile-fix-style';
+      style.textContent =
+        '@media (max-width: 599.98px){.layout-window-frame{min-width:0!important}}';
+      (document.head || document.documentElement).appendChild(style);
+
+      let mobile = false;
+      const syncLayoutClass = () => {
+        if (!document.body) return;
+        const width = window.innerWidth;
+        if (!mobile && width < MOBILE_BREAKPOINT) mobile = true;
+        else if (mobile && width >= MOBILE_EXIT_BREAKPOINT) mobile = false;
+        if (mobile) {
+          if (!document.body.classList.contains('wb-mobile-layout')) {
+            document.body.classList.add('wb-mobile-layout');
+          }
+        } else if (document.body.classList.contains('wb-mobile-layout')) {
+          // The shell's own hook may still want the class within its 24px
+          // hysteresis window; only remove it once we are comfortably wide.
+          document.body.classList.remove('wb-mobile-layout');
+        }
+      };
+      const onReady = () => {
+        syncLayoutClass();
+        window.addEventListener('resize', syncLayoutClass);
+      };
+      if (document.body) onReady();
+      else document.addEventListener('DOMContentLoaded', onReady, { once: true });
+
+      // 2) Scale desktop-fixed embedded iframes (ima) to fit narrow screens.
+      if (typeof window.ResizeObserver !== 'function') return;
+      const patchedParents = new WeakMap();
+      const observedParents = new WeakSet();
+      const restoreFrame = (frame) => {
+        frame.style.position = '';
+        frame.style.left = '';
+        frame.style.top = '';
+        frame.style.width = '';
+        frame.style.height = '';
+        frame.style.maxWidth = '';
+        frame.style.flex = '';
+        frame.style.transform = '';
+        frame.style.transformOrigin = '';
+        const parent = patchedParents.get(frame);
+        if (parent) {
+          if (parent.__wbMobilePatchedPosition) {
+            parent.style.position = '';
+            parent.__wbMobilePatchedPosition = false;
+          }
+          patchedParents.delete(frame);
+        }
+      };
+      const fitFrame = (frame) => {
+        const parent = frame.parentElement;
+        if (!parent) return;
+        const cs = getComputedStyle(parent);
+        const padL = parseFloat(cs.paddingLeft) || 0;
+        const padT = parseFloat(cs.paddingTop) || 0;
+        const contentW = Math.max(1, parent.clientWidth - padL - (parseFloat(cs.paddingRight) || 0));
+        const contentH = Math.max(1, parent.clientHeight - padT - (parseFloat(cs.paddingBottom) || 0));
+        const scale = contentW / EMBEDDED_VIRTUAL_WIDTH;
+        if (scale >= 1) {
+          restoreFrame(frame);
+          return;
+        }
+        if (cs.position === 'static') {
+          parent.style.position = 'relative';
+          parent.__wbMobilePatchedPosition = true;
+        }
+        frame.style.position = 'absolute';
+        frame.style.left = padL + 'px';
+        frame.style.top = padT + 'px';
+        frame.style.width = EMBEDDED_VIRTUAL_WIDTH + 'px';
+        frame.style.height = Math.ceil(contentH / scale) + 'px';
+        frame.style.maxWidth = 'none';
+        frame.style.flex = 'none';
+        frame.style.transform = 'scale(' + scale + ')';
+        frame.style.transformOrigin = 'top left';
+        patchedParents.set(frame, parent);
+        if (!observedParents.has(parent)) {
+          observedParents.add(parent);
+          resizeObserver.observe(parent);
+        }
+      };
+      let scheduled = false;
+      const apply = () => {
+        scheduled = false;
+        const narrow = window.innerWidth < MOBILE_BREAKPOINT;
+        document.querySelectorAll(EMBEDDED_SELECTOR).forEach((frame) => {
+          if (narrow) fitFrame(frame);
+          else restoreFrame(frame);
+        });
+      };
+      const schedule = () => {
+        if (scheduled) return;
+        scheduled = true;
+        requestAnimationFrame(apply);
+      };
+      const resizeObserver = new ResizeObserver(schedule);
+      new MutationObserver(schedule).observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+      });
+      window.addEventListener('resize', schedule);
+      if (document.body) schedule();
+      else document.addEventListener('DOMContentLoaded', schedule, { once: true });
+    } catch (e) {}
+  }
+
   // ---------------------------------------------------------------------------
   // 2. Runtime configuration and small identity helpers
   // ---------------------------------------------------------------------------
@@ -2543,6 +2669,7 @@
   hostBridge.ensureSocket();
 
   installBillingIframeWorkaround();
+  installMobileLayoutFixes();
 
   // The window controls belong to the Electron frame; inside fnOS iframes
   // they are meaningless, so hide them.
