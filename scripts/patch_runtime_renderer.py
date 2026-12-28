@@ -14,6 +14,10 @@
    打开/保留全屏的运行记录抽屉：否则路由切到会话后抽屉仍盖住主区，用户看到
    「点击没反应」。窄屏点击条目直接关闭抽屉，由路由定位到会话；桌面端保持
    原抽屉行为。
+8) 骨架页（skeleton/skeleton-bootstrap.js）在 25 秒后仍未收到启动完成信号时
+   显示「启动失败 / 重启」弹窗。慢网加载约 47MB 的前端资产很容易超过 25 秒，
+   导致误报。Web 适配层（window.__wbWebAdapter）放宽到 120 秒；Electron 桌面
+   模式保持 25 秒。
 
 WorkBuddy 资料库应用（library remote）会在后台预载已连接连接器对应的扩展，
 其中一个按钮是被渲染为隐藏 <wb-extension> 的 ima。该隐藏挂载点位于
@@ -121,6 +125,9 @@ MOBILE_RUNS_MARK = "window.innerWidth<=640&&!S?l.close():c.detail.open("
 MOBILE_ROUTE_ANCHOR = "w.current!==y&&(w.current=y,i.view.detail.open(S?"
 MOBILE_ROUTE_PATCH = "w.current!==y&&window.innerWidth>640&&(w.current=y,i.view.detail.open(S?"
 MOBILE_ROUTE_MARK = "w.current!==y&&window.innerWidth>640&&(w.current=y,i.view.detail.open(S?"
+SKELETON_ANCHOR = "setTimeout(()=>{b||V()},25e3)"
+SKELETON_PATCH = "setTimeout(()=>{b||V()},window.__wbWebAdapter?12e4:25e3)"
+SKELETON_MARK = "window.__wbWebAdapter?12e4:25e3"
 
 
 def find_router_asset(assets: Path):
@@ -239,6 +246,16 @@ def main(argv):
     if not assets.is_dir():
         print(f"not a directory: {assets}", file=sys.stderr)
         return 1
+    skeleton_path = assets.parent / "skeleton" / "skeleton-bootstrap.js"
+    if not skeleton_path.is_file():
+        print(f"missing skeleton bootstrap: {skeleton_path}", file=sys.stderr)
+        return 2
+    try:
+        skeleton_src = skeleton_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read skeleton bootstrap: {exc}", file=sys.stderr)
+        return 1
+    skeleton_patched = SKELETON_MARK in skeleton_src
 
     host_path, host_src, err = find_host_asset(assets)
     if err:
@@ -281,9 +298,9 @@ def main(argv):
     mobile_route_patched = MOBILE_ROUTE_MARK in common_src
     mobile_patched = mobile_runs_patched and mobile_route_patched
     if (host_patched and router_patched and lexiang_patched and flat_patched
-            and auth_patched and toast_patched and mobile_patched):
+            and auth_patched and toast_patched and mobile_patched and skeleton_patched):
         print(f"already patched: {host_path}, {lexiang_path}, {flat_path}, "
-              f"{auth_path}, {toast_path}, {common_path}")
+              f"{auth_path}, {toast_path}, {common_path}, {skeleton_path}")
         return 0
 
     host_out = host_src
@@ -365,6 +382,14 @@ def main(argv):
             return 2
         common_out = common_out.replace(MOBILE_ROUTE_ANCHOR, MOBILE_ROUTE_PATCH, 1)
 
+    skeleton_out = skeleton_src
+    if not skeleton_patched:
+        if skeleton_src.count(SKELETON_ANCHOR) != 1:
+            print(f"anchor_count(skeleton)={skeleton_src.count(SKELETON_ANCHOR)} in {skeleton_path}",
+                  file=sys.stderr)
+            return 2
+        skeleton_out = skeleton_src.replace(SKELETON_ANCHOR, SKELETON_PATCH, 1)
+
     try:
         if host_out != host_src:
             backup = write_with_backup(host_path, host_out.encode("utf-8"))
@@ -395,6 +420,11 @@ def main(argv):
             backup = write_with_backup(common_path, common_out.encode("utf-8"))
             print(f"patched {common_path}: bytes {len(common_src)} -> {len(common_out)}")
             print("sha256", hashlib.sha256(common_out.encode("utf-8")).hexdigest())
+            print(f"backup {backup}")
+        if not skeleton_patched:
+            backup = write_with_backup(skeleton_path, skeleton_out.encode("utf-8"))
+            print(f"patched {skeleton_path}: bytes {len(skeleton_src)} -> {len(skeleton_out)}")
+            print("sha256", hashlib.sha256(skeleton_out.encode("utf-8")).hexdigest())
             print(f"backup {backup}")
     except OSError as exc:
         print(f"cannot write renderer assets: {exc}", file=sys.stderr)

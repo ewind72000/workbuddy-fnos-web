@@ -4,6 +4,9 @@
 
 ## v5.11.8 修订 — 2026-12-27（未发布）
 
+### 修正（2026-12-28）
+- 修复 PC 浏览器慢网环境下 WorkBuddy 显示「启动失败 / 重启」弹窗（2026-12-28）：根因是骨架页 `skeleton/skeleton-bootstrap.js` 的 25 秒启动看门狗，而首屏约 47.75MB / 801 个请求的渲染资产未压缩（本地 6.56s 才移除骨架），慢网加载超过 25 秒即误报。`fpk/patched/app/adapter/server.mjs` 新增静态资源内容协商：文本类资产（js/css/html/json/svg/map/txt 等，≥1KB）按需 gzip（按 size+mtime 缓存，上限 48MB）并输出弱 ETag，`If-None-Match` 命中直接 304，保留 `Cache-Control: no-cache` 与 `Vary: Accept-Encoding`，覆盖 renderer 资产与 `/_wb/ext/` 两处静态服务；`scripts/patch_runtime_renderer.py` 新增骨架页补丁（Web 适配层 `window.__wbWebAdapter` 下 25s → 120s，桌面模式不变）；`scripts/p1-hotfix-deploy.sh` 备份骨架页并回收属主；新增 `tests/adapter/selftest_static_assets.mjs` 验证 gzip/304/明文/HEAD，自测脚本同步覆盖。详见 `docs/dual-mode-plan.md` §25。
+
 ### 修正
 - 双模式入口自动跳转（方案 A）：fnOS 应用中心的「WorkBuddy」与「WorkBuddy 桌面」两个快捷方式实际都指向根入口 `/<令牌>`，桌面模式下点击两者均落到「当前为桌面模式」503 指引页。gateway 现改为按当前模式自动 302：Web 模式访问 `/<令牌>/desktop[/...]` → `/<令牌>/`；桌面模式访问 `/<令牌>/` 等非 `desktop/` 的带令牌路径 → `/<令牌>/desktop/`；`/<令牌>/desktop` 仍 302 补齐斜杠；仅模式切换中 / 模式文件不可用时保留 503 说明页。涉及 `fpk/patched/app/gateway/server.mjs`、`tests/gateway/selftest_gateway.sh`、`README.md`、`docs/dual-mode-plan.md` §21。
 - 修正桌面入口页响应重复 `Content-Length`：KasmVNC 返回混合大小写 `Content-length`，gateway 原只删除 `Content-Length` 与 `content-length`，注入 `<head>` 脚本后又写入新的 `Content-Length`，导致浏览器报 `ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_LENGTH`。现按大小写不敏感的方式清除上游 `content-length` / `content-encoding` 再写入新值；selftest 模拟该头并断言仅一个 `Content-Length` 且与 body 长度一致。
