@@ -121,17 +121,13 @@
   // class, which the main shell adds through its own ResizeObserver.  Child
   // windows (settings, search, ...) render the same shell but never run that
   // hook, so on a phone they stay in desktop layout inside a 337px-wide
-  // window.  Also, several desktop-oriented third-party apps (ima library)
-  // are embedded with a fixed ~880px layout and clip their login entry on
-  // narrow screens.  This helper adds the missing mobile class, drops the
-  // shell's hard-coded 400px min-width, and scales fixed-width embedded
-  // iframes to fit the available width.
+  // window.  This helper adds the missing mobile class and drops the shell's
+  // hard-coded 400px min-width.  Embedded ima / lexiang pages get dedicated
+  // mobile treatments in installMobileImaPanel / installMobileLexiangHint.
   function installMobileLayoutFixes() {
     try {
       const MOBILE_BREAKPOINT = 600;
       const MOBILE_EXIT_BREAKPOINT = 624;
-      const EMBEDDED_SELECTOR = 'iframe.ima-library-view__iframe';
-      const EMBEDDED_VIRTUAL_WIDTH = 900;
 
       // 1) Remove the shell's inline `min-width: 400px` on narrow windows.
       const style = document.createElement('style');
@@ -162,77 +158,899 @@
       };
       if (document.body) onReady();
       else document.addEventListener('DOMContentLoaded', onReady, { once: true });
+    } catch (e) {}
+  }
 
-      // 2) Scale desktop-fixed embedded iframes (ima) to fit narrow screens.
-      if (typeof window.ResizeObserver !== 'function') return;
-      const patchedParents = new WeakMap();
-      const observedParents = new WeakSet();
-      const restoreFrame = (frame) => {
-        frame.style.position = '';
-        frame.style.left = '';
-        frame.style.top = '';
-        frame.style.width = '';
-        frame.style.height = '';
-        frame.style.maxWidth = '';
-        frame.style.flex = '';
-        frame.style.transform = '';
-        frame.style.transformOrigin = '';
-        const parent = patchedParents.get(frame);
-        if (parent) {
-          if (parent.__wbMobilePatchedPosition) {
-            parent.style.position = '';
-            parent.__wbMobilePatchedPosition = false;
+  // The ima "知识库" panel embeds https://ima.qq.com/open-wikis in an iframe.
+  // That page is a desktop layout (~880px wide) and on a phone most of it is
+  // clipped, including its login entry.  On narrow viewports we hide the
+  // iframe and draw a native list / search / preview panel on top of it, using
+  // the same host-side extension API (window.wb.extensions.invoke('ima', ...)).
+  function installMobileImaPanel() {
+    try {
+      const MOBILE_BREAKPOINT = 600;
+      const MAX_TEXT_PREVIEW = 400000;
+      const BACK_SVG =
+        '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>';
+      const REFRESH_SVG =
+        '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>';
+      const OPEN_SVG =
+        '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4L10 14"/><path d="M11 5H5v14h14v-6"/></svg>';
+      const FOLDER_SVG =
+        '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M10.4 4.5H5a2 2 0 0 0-2 2V18a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5a2 2 0 0 0-2-2h-7.2l-1.9-2.1z"/></svg>';
+      const FILE_SVG =
+        '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg>';
+
+      const invokeIma = async (method, params) => {
+        const bridge = window.wb;
+        if (!bridge || !bridge.extensions || typeof bridge.extensions.invoke !== 'function') {
+          throw new Error('ima 扩展接口不可用');
+        }
+        const res = await bridge.extensions.invoke('ima', method, params || {});
+        if (
+          res &&
+          typeof res === 'object' &&
+          res.ret_code !== undefined &&
+          Number(res.ret_code) !== 0
+        ) {
+          throw new Error(res.err_msg || res.message || 'ima 接口调用失败');
+        }
+        return res;
+      };
+      const errorText = (err) =>
+        (err && err.message) || String(err) || '加载失败';
+
+      if (!document.getElementById('wb-ima-mobile-style')) {
+        const style = document.createElement('style');
+        style.id = 'wb-ima-mobile-style';
+        style.textContent = `
+.wb-ima-m{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;min-height:0;box-sizing:border-box;background:var(--vscode-editor-background,#fff);color:var(--vscode-foreground,#1f2328);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;-webkit-tap-highlight-color:transparent}
+.wb-ima-m *{box-sizing:border-box}
+.wb-ima-m__bar{display:flex;align-items:center;gap:2px;padding:6px 8px 4px;flex:0 0 auto}
+.wb-ima-m__iconbtn{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;flex:0 0 36px;padding:0;border:0;border-radius:8px;background:transparent;color:inherit;cursor:pointer}
+.wb-ima-m__iconbtn:active{background:var(--vscode-toolbar-hoverBackground,rgba(128,128,128,.18))}
+.wb-ima-m__title{flex:1 1 auto;min-width:0;padding:0 4px;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wb-ima-m__search{display:flex;gap:6px;padding:0 10px 8px;flex:0 0 auto}
+.wb-ima-m__search input{flex:1 1 auto;min-width:0;height:36px;padding:0 10px;border:1px solid var(--vscode-input-border,var(--vscode-widget-border,rgba(128,128,128,.35)));border-radius:8px;background:var(--vscode-input-background,#fff);color:var(--vscode-input-foreground,inherit);font-size:14px;outline:none;-webkit-appearance:none;appearance:none}
+.wb-ima-m__search input:focus{border-color:var(--vscode-focusBorder,#0a84ff)}
+.wb-ima-m__search-btn{flex:0 0 auto;height:36px;padding:0 12px;border:0;border-radius:8px;background:var(--vscode-button-background,#0a84ff);color:var(--vscode-button-foreground,#fff);font-size:14px;cursor:pointer}
+.wb-ima-m__crumb{flex:0 0 auto;padding:0 12px 6px;font-size:12px;line-height:1.4;opacity:.6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wb-ima-m__scroll{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 8px 24px}
+.wb-ima-m__loading,.wb-ima-m__empty{padding:28px 10px;text-align:center;font-size:13px;opacity:.6}
+.wb-ima-m__error{margin:14px 2px;padding:12px;border:1px solid rgba(220,70,70,.35);border-radius:8px;background:rgba(220,70,70,.08);font-size:13px;line-height:1.55;word-break:break-word}
+.wb-ima-m__retry{margin-top:8px;padding:4px 12px;border:1px solid currentColor;border-radius:6px;background:transparent;color:inherit;font-size:12px;cursor:pointer}
+.wb-ima-m__section{margin:12px 4px 4px;font-size:12px;font-weight:600;opacity:.55}
+.wb-ima-m__card{display:flex;align-items:center;gap:10px;width:100%;margin:6px 0;padding:12px 10px;border:1px solid var(--vscode-widget-border,rgba(128,128,128,.22));border-radius:10px;background:var(--vscode-sideBar-background,var(--vscode-editor-background,#fff));color:inherit;font:inherit;text-align:left;cursor:pointer}
+.wb-ima-m__card:active{background:var(--vscode-list-hoverBackground,rgba(128,128,128,.12))}
+.wb-ima-m__row{display:flex;align-items:center;gap:10px;width:100%;padding:11px 6px;border:0;border-bottom:1px solid var(--vscode-widget-border,rgba(128,128,128,.14));background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.wb-ima-m__row:active{background:var(--vscode-list-hoverBackground,rgba(128,128,128,.12))}
+.wb-ima-m__icon{display:inline-flex;flex:0 0 28px;width:28px;height:28px;align-items:center;justify-content:center;font-size:20px;line-height:1;opacity:.7}
+.wb-ima-m__info{display:flex;flex:1 1 auto;min-width:0;flex-direction:column;gap:2px}
+.wb-ima-m__name{font-size:14px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wb-ima-m__meta{font-size:11px;line-height:1.3;opacity:.55;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wb-ima-m__chev{flex:0 0 auto;font-size:20px;line-height:1;opacity:.4}
+.wb-ima-m__more{display:block;width:100%;margin:10px 0 0;padding:10px;border:0;border-radius:8px;background:var(--vscode-list-hoverBackground,rgba(128,128,128,.12));color:inherit;font-size:13px;cursor:pointer}
+.wb-ima-m__more:disabled{opacity:.5}
+.wb-ima-m__notice{margin:8px 2px;padding:10px 12px;border:1px solid rgba(210,150,0,.35);border-radius:8px;background:rgba(210,150,0,.08);font-size:12px;line-height:1.55;word-break:break-word}
+.wb-ima-m__preview{display:flex;flex-direction:column;gap:8px;min-height:100%}
+.wb-ima-m__image{display:block;max-width:100%;height:auto;margin:0 auto;border-radius:6px}
+.wb-ima-m__text{margin:0;padding:12px;border:1px solid var(--vscode-widget-border,rgba(128,128,128,.22));border-radius:8px;background:var(--vscode-editor-background,#fff);font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere}
+.wb-ima-m__frame{display:block;width:100%;height:70vh;min-height:420px;border:1px solid var(--vscode-widget-border,rgba(128,128,128,.22));border-radius:8px;background:#fff}
+.wb-ima-m--dark{background:#1f1f1f;color:#e6e6e6}
+.wb-ima-m--dark .wb-ima-m__search input{background:#2a2a2a;border-color:#454545;color:#e6e6e6}
+.wb-ima-m--dark .wb-ima-m__text{background:#1b1b1b;border-color:#3a3a3a}
+.wb-ima-m--dark .wb-ima-m__card{background:#252526;border-color:#3a3a3a}
+.wb-ima-m--dark .wb-ima-m__notice,.wb-ima-m--dark .wb-ima-m__error{background:rgba(255,255,255,.04)}
+.wb-ima-m-host iframe.ima-library-view__iframe{display:none!important}
+.wb-ima-m-host{position:relative!important}
+`;
+        (document.head || document.documentElement).appendChild(style);
+      }
+
+      const el = (tag, cls, text) => {
+        const node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      };
+
+      const isDark = () => {
+        if (!document.body) return false;
+        return (
+          document.body.classList.contains('vscode-dark') ||
+          document.body.classList.contains('vscode-high-contrast') ||
+          document.body.classList.contains('dark')
+        );
+      };
+
+      let ui = null;
+      let state = null;
+      let hostView = null;
+      let lastKey = '';
+
+      const createState = () => ({
+        screen: 'home',
+        groups: [],
+        groupsLoading: false,
+        groupsError: '',
+        groupsReq: 0,
+        kbQuery: '',
+        kbResults: [],
+        kbSearching: false,
+        kbSearchError: '',
+        kbSearchReq: 0,
+        kb: null,
+        path: [],
+        folderId: null,
+        items: [],
+        cursor: null,
+        isEnd: true,
+        filesLoading: false,
+        filesError: '',
+        filesReq: 0,
+        fileQuery: '',
+        fileResults: null,
+        fileSearching: false,
+        fileSearchError: '',
+        fileSearchReq: 0,
+        preview: null,
+        previewReq: 0,
+      });
+
+      const loadGroups = async () => {
+        const st = state;
+        if (!st) return;
+        const req = ++st.groupsReq;
+        st.groupsLoading = true;
+        st.groupsError = '';
+        render();
+        try {
+          const res = await invokeIma('kbList', {});
+          if (!state || state !== st || st.groupsReq !== req) return;
+          const raw = res && Array.isArray(res.groups) ? res.groups : [];
+          const groups = [];
+          for (const group of raw) {
+            if (!group || !Array.isArray(group.items)) continue;
+            const items = [];
+            for (const item of group.items) {
+              if (!item) continue;
+              items.push({
+                id: item.id,
+                name: item.name || '未命名知识库',
+                description: item.description || '',
+                fileCount: item.fileCount,
+              });
+            }
+            if (items.length) groups.push({ type: group.type, typeName: group.typeName || '知识库', items });
           }
-          patchedParents.delete(frame);
+          st.groups = groups;
+          st.groupsLoading = false;
+          render();
+        } catch (err) {
+          if (!state || state !== st || st.groupsReq !== req) return;
+          st.groupsLoading = false;
+          st.groupsError = errorText(err);
+          render();
         }
       };
-      const fitFrame = (frame) => {
-        const parent = frame.parentElement;
-        if (!parent) return;
-        const cs = getComputedStyle(parent);
-        const padL = parseFloat(cs.paddingLeft) || 0;
-        const padT = parseFloat(cs.paddingTop) || 0;
-        const contentW = Math.max(1, parent.clientWidth - padL - (parseFloat(cs.paddingRight) || 0));
-        const contentH = Math.max(1, parent.clientHeight - padT - (parseFloat(cs.paddingBottom) || 0));
-        const scale = contentW / EMBEDDED_VIRTUAL_WIDTH;
-        if (scale >= 1) {
-          restoreFrame(frame);
+
+      const runKbSearch = async (queryRaw) => {
+        const st = state;
+        if (!st) return;
+        const query = String(queryRaw || '').trim();
+        st.kbQuery = query;
+        const req = ++st.kbSearchReq;
+        st.kbSearchError = '';
+        if (!query) {
+          st.kbResults = [];
+          st.kbSearching = false;
+          render();
           return;
         }
-        if (cs.position === 'static') {
-          parent.style.position = 'relative';
-          parent.__wbMobilePatchedPosition = true;
-        }
-        frame.style.position = 'absolute';
-        frame.style.left = padL + 'px';
-        frame.style.top = padT + 'px';
-        frame.style.width = EMBEDDED_VIRTUAL_WIDTH + 'px';
-        frame.style.height = Math.ceil(contentH / scale) + 'px';
-        frame.style.maxWidth = 'none';
-        frame.style.flex = 'none';
-        frame.style.transform = 'scale(' + scale + ')';
-        frame.style.transformOrigin = 'top left';
-        patchedParents.set(frame, parent);
-        if (!observedParents.has(parent)) {
-          observedParents.add(parent);
-          resizeObserver.observe(parent);
+        st.kbSearching = true;
+        render();
+        try {
+          const res = await invokeIma('kbSearch', { query: query, limit: 30 });
+          if (!state || state !== st || st.kbSearchReq !== req) return;
+          const list = res && Array.isArray(res.items) ? res.items : [];
+          st.kbResults = list
+            .filter((item) => item && item.id)
+            .map((item) => ({
+              id: item.id,
+              name: item.name || item.title || '未命名知识库',
+              description: item.description || '',
+            }));
+          st.kbSearching = false;
+          render();
+        } catch (err) {
+          if (!state || state !== st || st.kbSearchReq !== req) return;
+          st.kbSearching = false;
+          st.kbSearchError = errorText(err);
+          render();
         }
       };
+
+      const runFileSearch = async (queryRaw) => {
+        const st = state;
+        if (!st || !st.kb) return;
+        const query = String(queryRaw || '').trim();
+        st.fileQuery = query;
+        const req = ++st.fileSearchReq;
+        st.fileSearchError = '';
+        if (!query) {
+          st.fileResults = null;
+          st.fileSearching = false;
+          render();
+          return;
+        }
+        st.fileSearching = true;
+        render();
+        try {
+          const res = await invokeIma('filesSearch', {
+            kbId: st.kb.id,
+            q: query,
+            limit: 50,
+          });
+          if (!state || state !== st || st.fileSearchReq !== req) return;
+          const list = res && Array.isArray(res.items) ? res.items : [];
+          st.fileResults = list.filter((item) => item && !item.isFolder);
+          st.fileSearching = false;
+          render();
+        } catch (err) {
+          if (!state || state !== st || st.fileSearchReq !== req) return;
+          st.fileSearching = false;
+          st.fileSearchError = errorText(err);
+          render();
+        }
+      };
+
+      const loadFiles = async (reset) => {
+        const st = state;
+        if (!st || !st.kb) return;
+        const req = ++st.filesReq;
+        if (reset) {
+          st.items = [];
+          st.cursor = null;
+          st.isEnd = true;
+          st.filesError = '';
+        }
+        st.filesLoading = true;
+        render();
+        try {
+          const params = { kbId: st.kb.id, limit: 50 };
+          if (st.folderId) params.folderId = st.folderId;
+          if (!reset && st.cursor) params.cursor = st.cursor;
+          const res = await invokeIma('filesList', params);
+          if (!state || state !== st || st.filesReq !== req) return;
+          const items = res && Array.isArray(res.items) ? res.items : [];
+          if (reset) st.items = items;
+          else st.items = st.items.concat(items);
+          st.isEnd = !res || res.isEnd !== false;
+          st.cursor = st.isEnd ? null : res && res.nextCursor ? res.nextCursor : null;
+          st.filesLoading = false;
+          render();
+        } catch (err) {
+          if (!state || state !== st || st.filesReq !== req) return;
+          st.filesLoading = false;
+          st.filesError = errorText(err);
+          render();
+        }
+      };
+
+      const openKb = (kb) => {
+        const st = state;
+        if (!st || !kb) return;
+        st.screen = 'kb';
+        st.kb = { id: kb.id, name: kb.name || '知识库' };
+        st.path = [];
+        st.folderId = null;
+        st.items = [];
+        st.cursor = null;
+        st.isEnd = true;
+        st.filesError = '';
+        st.filesReq++;
+        st.fileQuery = '';
+        st.fileResults = null;
+        st.fileSearchError = '';
+        st.fileSearchReq++;
+        if (ui) ui.input.value = '';
+        render();
+        loadFiles(true);
+      };
+
+      const enterFolder = (item) => {
+        const st = state;
+        if (!st) return;
+        const info = item.folderInfo || {};
+        let folderId = info.folder_id || item.folder_id || item.mediaId || '';
+        if (folderId) folderId = String(folderId);
+        if (!folderId) return;
+        st.path.push({ id: folderId, name: item.title || item.name || '文件夹' });
+        st.folderId = folderId;
+        st.items = [];
+        st.cursor = null;
+        st.isEnd = true;
+        st.filesError = '';
+        st.filesReq++;
+        loadFiles(true);
+      };
+
+      const openPreview = async (item) => {
+        const st = state;
+        if (!st || !item) return;
+        const req = ++st.previewReq;
+        st.screen = 'preview';
+        st.preview = {
+          item: item,
+          title: item.title || item.name || '文件',
+          loading: true,
+          kind: 'loading',
+          content: '',
+          src: '',
+          message: '',
+          openUrl: '',
+        };
+        render();
+        try {
+          const view = await invokeIma('filesViewUrl', { fileId: item.mediaId });
+          if (!state || state !== st || st.previewReq !== req) return;
+          const pv = st.preview;
+          const type = Number(item.mediaType);
+          const downloadUrl = view && view.download_url ? String(view.download_url) : '';
+          const previewUrl = view && view.preview_url ? String(view.preview_url) : '';
+          pv.openUrl = previewUrl || downloadUrl;
+          if (type === 11) {
+            pv.loading = false;
+            pv.kind = 'note';
+            pv.message =
+              'ima 笔记的预览依赖 ima 网页端登录，当前环境无法直接显示。可在电脑端 ima 中查看这篇笔记。';
+          } else if (type === 9) {
+            if (!downloadUrl) throw new Error('未获取到图片地址');
+            pv.loading = false;
+            pv.kind = 'image';
+            pv.src = downloadUrl;
+          } else if (type === 6 || type === 7) {
+            if (!downloadUrl) throw new Error('未获取到文件地址');
+            const contentRes = await invokeIma('filesContent', { url: downloadUrl });
+            if (!state || state !== st || st.previewReq !== req) return;
+            const content =
+              contentRes && typeof contentRes.content === 'string' ? contentRes.content : '';
+            pv.loading = false;
+            pv.kind = 'text';
+            pv.content = content;
+            if (content.length > MAX_TEXT_PREVIEW) {
+              pv.content = content.slice(0, MAX_TEXT_PREVIEW);
+              pv.message = '内容较长，仅显示前 ' + MAX_TEXT_PREVIEW + ' 个字符。';
+            }
+          } else if (previewUrl) {
+            pv.loading = false;
+            pv.kind = 'iframe';
+            pv.src = previewUrl;
+            pv.message = '若预览空白或提示加载失败，可点击右上角按钮在新窗口打开并登录 ima。';
+          } else if (downloadUrl) {
+            pv.loading = false;
+            pv.kind = 'unsupported';
+            pv.message = '该文件暂不支持在线上预览，可点击右上角按钮在新窗口打开或下载。';
+          } else {
+            pv.loading = false;
+            pv.kind = 'unsupported';
+            pv.message = '该文件暂不支持在手机上预览。';
+          }
+          render();
+        } catch (err) {
+          if (!state || state !== st || st.previewReq !== req) return;
+          if (st.preview) {
+            st.preview.loading = false;
+            st.preview.kind = 'error';
+            st.preview.message = errorText(err);
+          }
+          render();
+        }
+      };
+
+      const goBack = () => {
+        const st = state;
+        if (!st || !ui) return;
+        if (st.screen === 'preview') {
+          st.screen = 'kb';
+          st.preview = null;
+          st.previewReq++;
+          render();
+          return;
+        }
+        if (st.screen === 'kb') {
+          if (st.fileResults !== null || st.fileSearching || st.fileSearchError) {
+            st.fileQuery = '';
+            st.fileResults = null;
+            st.fileSearchError = '';
+            st.fileSearching = false;
+            st.fileSearchReq++;
+            ui.input.value = '';
+            render();
+            return;
+          }
+          if (st.path.length) {
+            st.path.pop();
+            st.folderId = st.path.length ? st.path[st.path.length - 1].id : null;
+            loadFiles(true);
+            return;
+          }
+          st.screen = 'home';
+          st.kb = null;
+          st.path = [];
+          st.folderId = null;
+          st.items = [];
+          st.cursor = null;
+          st.isEnd = true;
+          st.filesError = '';
+          st.filesReq++;
+          st.fileQuery = '';
+          st.fileResults = null;
+          st.fileSearchError = '';
+          st.fileSearchReq++;
+          ui.input.value = st.kbQuery || '';
+          render();
+          return;
+        }
+        if (st.screen === 'home' && st.kbQuery) {
+          st.kbQuery = '';
+          st.kbResults = [];
+          st.kbSearchError = '';
+          st.kbSearching = false;
+          st.kbSearchReq++;
+          ui.input.value = '';
+          render();
+        }
+      };
+
+      const searchSubmit = () => {
+        const st = state;
+        if (!st || !ui) return;
+        const q = ui.input.value.trim();
+        if (st.screen === 'home') {
+          if (!q) {
+            st.kbQuery = '';
+            st.kbResults = [];
+            st.kbSearchError = '';
+            st.kbSearching = false;
+            st.kbSearchReq++;
+            render();
+            return;
+          }
+          runKbSearch(q);
+        } else if (st.screen === 'kb') {
+          if (!q) {
+            st.fileQuery = '';
+            st.fileResults = null;
+            st.fileSearchError = '';
+            st.fileSearching = false;
+            st.fileSearchReq++;
+            render();
+            return;
+          }
+          runFileSearch(q);
+        }
+      };
+
+      const refreshCurrent = () => {
+        const st = state;
+        if (!st) return;
+        if (st.screen === 'home') {
+          if (st.kbQuery) runKbSearch(st.kbQuery);
+          else loadGroups();
+        } else if (st.screen === 'kb') {
+          if (st.fileQuery) runFileSearch(st.fileQuery);
+          else loadFiles(true);
+        } else if (st.screen === 'preview' && st.preview && st.preview.item) {
+          openPreview(st.preview.item);
+        }
+      };
+
+      const openExternally = () => {
+        const st = state;
+        if (!st) return;
+        let url = 'https://ima.qq.com/open-wikis';
+        if (st.screen === 'preview' && st.preview && st.preview.openUrl) {
+          url = st.preview.openUrl;
+        }
+        window.open(url, '_blank', 'noopener,noreferrer');
+      };
+
+      const errorBlock = (message, retry) => {
+        const box = el('div', 'wb-ima-m__error', message || '加载失败');
+        if (retry) {
+          const b = el('button', 'wb-ima-m__retry', '重试');
+          b.type = 'button';
+          b.addEventListener('click', retry);
+          box.appendChild(document.createElement('br'));
+          box.appendChild(b);
+        }
+        return box;
+      };
+
+      const sectionTitle = (text) => el('div', 'wb-ima-m__section', text);
+
+      const kbCard = (kb) => {
+        const card = el('button', 'wb-ima-m__card');
+        card.type = 'button';
+        const icon = el('span', 'wb-ima-m__icon', (kb.name || '?').trim().charAt(0) || '?');
+        const info = el('span', 'wb-ima-m__info');
+        info.appendChild(el('span', 'wb-ima-m__name', kb.name || '未命名知识库'));
+        const metaParts = [];
+        if (kb.fileCount !== undefined && kb.fileCount !== null) metaParts.push(kb.fileCount + ' 个文件');
+        if (kb.description) metaParts.push(kb.description);
+        if (metaParts.length) info.appendChild(el('span', 'wb-ima-m__meta', metaParts.join(' · ')));
+        card.appendChild(icon);
+        card.appendChild(info);
+        card.appendChild(el('span', 'wb-ima-m__chev', '›'));
+        card.addEventListener('click', () => openKb(kb));
+        return card;
+      };
+
+      const fileRow = (item) => {
+        const row = el('button', 'wb-ima-m__row');
+        row.type = 'button';
+        const isFolder = !!item.isFolder;
+        const icon = el('span', 'wb-ima-m__icon');
+        icon.innerHTML = isFolder ? FOLDER_SVG : FILE_SVG;
+        const info = el('span', 'wb-ima-m__info');
+        info.appendChild(el('span', 'wb-ima-m__name', item.title || item.name || '未命名'));
+        const metaParts = [];
+        if (item.mediaTypeInfo && item.mediaTypeInfo.name) metaParts.push(item.mediaTypeInfo.name);
+        if (item.introduction) metaParts.push(item.introduction);
+        else if (item.timeWording) metaParts.push(item.timeWording);
+        if (metaParts.length) info.appendChild(el('span', 'wb-ima-m__meta', metaParts.join(' · ')));
+        row.appendChild(icon);
+        row.appendChild(info);
+        if (isFolder) row.appendChild(el('span', 'wb-ima-m__chev', '›'));
+        row.addEventListener('click', () => {
+          if (!state || state.screen !== 'kb') return;
+          if (isFolder) enterFolder(item);
+          else openPreview(item);
+        });
+        return row;
+      };
+
+      const ensureUi = () => {
+        if (ui) return ui;
+        const root = el('div', 'wb-ima-m');
+        root.id = 'wb-ima-mobile-root';
+        const bar = el('div', 'wb-ima-m__bar');
+        const back = el('button', 'wb-ima-m__iconbtn');
+        back.type = 'button';
+        back.setAttribute('aria-label', '返回');
+        back.title = '返回';
+        back.innerHTML = BACK_SVG;
+        const title = el('div', 'wb-ima-m__title', 'ima 知识库');
+        const openButton = el('button', 'wb-ima-m__iconbtn');
+        openButton.type = 'button';
+        openButton.setAttribute('aria-label', '在新窗口打开');
+        openButton.title = '在新窗口打开';
+        openButton.innerHTML = OPEN_SVG;
+        const refreshButton = el('button', 'wb-ima-m__iconbtn');
+        refreshButton.type = 'button';
+        refreshButton.setAttribute('aria-label', '刷新');
+        refreshButton.title = '刷新';
+        refreshButton.innerHTML = REFRESH_SVG;
+        bar.appendChild(back);
+        bar.appendChild(title);
+        bar.appendChild(openButton);
+        bar.appendChild(refreshButton);
+        const search = el('div', 'wb-ima-m__search');
+        const input = document.createElement('input');
+        input.type = 'search';
+        input.setAttribute('enterkeyhint', 'search');
+        input.setAttribute('autocomplete', 'off');
+        input.setAttribute('spellcheck', 'false');
+        input.setAttribute('aria-label', '搜索知识库或文件');
+        const searchButton = el('button', 'wb-ima-m__search-btn', '搜索');
+        searchButton.type = 'button';
+        search.appendChild(input);
+        search.appendChild(searchButton);
+        const crumb = el('div', 'wb-ima-m__crumb');
+        const body = el('div', 'wb-ima-m__scroll');
+        root.appendChild(bar);
+        root.appendChild(search);
+        root.appendChild(crumb);
+        root.appendChild(body);
+        ui = { root, back, title, openButton, refreshButton, search, input, searchButton, crumb, body };
+        back.addEventListener('click', goBack);
+        openButton.addEventListener('click', openExternally);
+        refreshButton.addEventListener('click', refreshCurrent);
+        searchButton.addEventListener('click', searchSubmit);
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            searchSubmit();
+          }
+        });
+        return ui;
+      };
+
+      const render = () => {
+        if (!ui || !state) return;
+        const st = state;
+        ui.root.classList.toggle('wb-ima-m--dark', isDark());
+        const screen = st.screen;
+
+        ui.title.textContent =
+          screen === 'home'
+            ? 'ima 知识库'
+            : screen === 'kb'
+              ? (st.kb && st.kb.name) || 'ima 知识库'
+              : (st.preview && st.preview.title) || '预览';
+
+        ui.back.style.display = screen === 'home' && !st.kbQuery ? 'none' : '';
+        ui.search.style.display = screen === 'preview' ? 'none' : '';
+        ui.input.placeholder =
+          screen === 'home' ? '搜索知识库' : screen === 'kb' ? '在当前知识库中搜索' : '';
+
+        let crumbText = '';
+        if (screen === 'kb' && st.kb) {
+          const parts = [st.kb.name];
+          st.path.forEach((part) => parts.push(part.name));
+          crumbText = parts.join(' / ');
+          if (st.fileResults !== null && st.fileQuery) crumbText += ' · 搜索 “' + st.fileQuery + '”';
+        } else if (screen === 'preview' && st.kb) {
+          const parts = [st.kb.name];
+          st.path.forEach((part) => parts.push(part.name));
+          crumbText = parts.join(' / ');
+        } else if (screen === 'home' && st.kbQuery) {
+          crumbText = '搜索 “' + st.kbQuery + '”';
+        }
+        ui.crumb.textContent = crumbText;
+        ui.crumb.style.display = crumbText ? '' : 'none';
+
+        const body = ui.body;
+        while (body.firstChild) body.removeChild(body.firstChild);
+        body.className = 'wb-ima-m__scroll' + (screen === 'preview' ? ' wb-ima-m__preview' : '');
+
+        if (screen === 'home') {
+          if (st.kbSearching) {
+            body.appendChild(el('div', 'wb-ima-m__loading', '搜索中…'));
+          } else if (st.kbSearchError) {
+            body.appendChild(errorBlock(st.kbSearchError, () => runKbSearch(st.kbQuery)));
+          } else if (st.kbQuery) {
+            const list = st.kbResults || [];
+            if (!list.length) {
+              body.appendChild(el('div', 'wb-ima-m__empty', '没有找到匹配的知识库'));
+            } else {
+              body.appendChild(sectionTitle('搜索结果（' + list.length + '）'));
+              list.forEach((kb) => body.appendChild(kbCard(kb)));
+            }
+          } else if (st.groupsLoading && st.groups.length === 0) {
+            body.appendChild(el('div', 'wb-ima-m__loading', '加载中…'));
+          } else if (st.groupsError && st.groups.length === 0) {
+            body.appendChild(errorBlock(st.groupsError, loadGroups));
+          } else if (!st.groups.length) {
+            body.appendChild(el('div', 'wb-ima-m__empty', '还没有知识库'));
+          } else {
+            st.groups.forEach((group) => {
+              if (!group.items || !group.items.length) return;
+              body.appendChild(sectionTitle(group.typeName || '知识库'));
+              group.items.forEach((kb) => body.appendChild(kbCard(kb)));
+            });
+          }
+        } else if (screen === 'kb') {
+          if (st.fileSearching) {
+            body.appendChild(el('div', 'wb-ima-m__loading', '搜索中…'));
+          } else if (st.fileSearchError) {
+            body.appendChild(errorBlock(st.fileSearchError, () => runFileSearch(st.fileQuery)));
+          } else if (st.fileResults !== null) {
+            const list = st.fileResults;
+            if (!list.length) {
+              body.appendChild(
+                el('div', 'wb-ima-m__empty', '没有找到与 “' + st.fileQuery + '” 相关的文件')
+              );
+            } else {
+              list.forEach((item) => body.appendChild(fileRow(item)));
+            }
+          } else if (st.filesLoading && st.items.length === 0) {
+            body.appendChild(el('div', 'wb-ima-m__loading', '加载中…'));
+          } else if (st.filesError && st.items.length === 0) {
+            body.appendChild(errorBlock(st.filesError, () => loadFiles(true)));
+          } else {
+            if (!st.items.length) {
+              body.appendChild(el('div', 'wb-ima-m__empty', '这个文件夹还是空的'));
+            }
+            st.items.forEach((item) => body.appendChild(fileRow(item)));
+            if (st.filesError) body.appendChild(errorBlock(st.filesError, () => loadFiles(true)));
+            if (!st.isEnd) {
+              const more = el('button', 'wb-ima-m__more', st.filesLoading ? '加载中…' : '加载更多');
+              more.type = 'button';
+              more.disabled = !!st.filesLoading;
+              more.addEventListener('click', () => loadFiles(false));
+              body.appendChild(more);
+            }
+          }
+        } else if (screen === 'preview') {
+          const pv = st.preview;
+          if (!pv || pv.loading) {
+            body.appendChild(el('div', 'wb-ima-m__loading', '加载中…'));
+          } else if (pv.kind === 'error') {
+            body.appendChild(errorBlock(pv.message || '加载失败', () => openPreview(pv.item)));
+          } else if (pv.kind === 'image') {
+            const img = document.createElement('img');
+            img.className = 'wb-ima-m__image';
+            img.alt = pv.title || '图片';
+            img.src = pv.src;
+            img.addEventListener('error', () => {
+              if (!img.parentNode) return;
+              img.parentNode.insertBefore(
+                el('div', 'wb-ima-m__notice', '图片无法加载，可点击右上角按钮在新窗口打开。'),
+                img
+              );
+            });
+            body.appendChild(img);
+          } else if (pv.kind === 'text') {
+            const pre = el('pre', 'wb-ima-m__text');
+            pre.textContent = pv.content || '（空内容）';
+            body.appendChild(pre);
+            if (pv.message) body.appendChild(el('div', 'wb-ima-m__notice', pv.message));
+          } else if (pv.kind === 'iframe') {
+            if (pv.message) body.appendChild(el('div', 'wb-ima-m__notice', pv.message));
+            const frame = document.createElement('iframe');
+            frame.className = 'wb-ima-m__frame';
+            frame.src = pv.src;
+            frame.title = pv.title || '预览';
+            body.appendChild(frame);
+          } else {
+            if (pv.message) body.appendChild(el('div', 'wb-ima-m__notice', pv.message));
+          }
+        }
+
+        const key =
+          screen +
+          '|' +
+          (st.kb ? st.kb.id : '') +
+          '|' +
+          st.path.map((part) => part.id).join('/') +
+          '|' +
+          (st.fileQuery || '') +
+          '|' +
+          (st.preview && st.preview.item ? st.preview.item.mediaId : '');
+        if (key !== lastKey) {
+          lastKey = key;
+          body.scrollTop = 0;
+        }
+      };
+
+      const mount = (view) => {
+        if (!view) return;
+        if (!ui) ensureUi();
+        view.classList.add('wb-ima-m-host');
+        if (ui.root.parentNode !== view) view.insertBefore(ui.root, view.firstChild);
+        hostView = view;
+        if (!state) {
+          state = createState();
+          render();
+          loadGroups();
+        } else {
+          render();
+        }
+      };
+
+      const unmount = () => {
+        if (hostView) hostView.classList.remove('wb-ima-m-host');
+        if (ui && ui.root && ui.root.parentNode) ui.root.parentNode.removeChild(ui.root);
+        hostView = null;
+      };
+
       let scheduled = false;
-      const apply = () => {
+      const sync = () => {
+        const narrow = window.innerWidth < MOBILE_BREAKPOINT;
+        const view = document.querySelector('.ima-library-view');
+        const visible = !!view && view.getClientRects().length > 0;
+        if (!narrow || !view || !visible) {
+          unmount();
+          return;
+        }
+        const mounted = !!(ui && ui.root && ui.root.parentNode === view && hostView === view);
+        if (!mounted) mount(view);
+      };
+      const schedule = () => {
+        if (scheduled) return;
+        scheduled = true;
+        requestAnimationFrame(() => {
+          scheduled = false;
+          sync();
+        });
+      };
+
+      new MutationObserver(schedule).observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+      });
+      window.addEventListener('resize', schedule);
+      if (document.body) schedule();
+      else document.addEventListener('DOMContentLoaded', schedule, { once: true });
+    } catch (e) {}
+  }
+
+  // lexiang's embedded OAuth page shows a "微信登录" button that opens a
+  // weixin:// deep link; inside an iframe on a phone that is often blocked
+  // (ERR_UNKNOWN_URL_SCHEME).  On narrow screens, add a small banner above the
+  // embedded webview pointing to the other login methods and offering a reload,
+  // so users are not stuck on the browser error page.
+  function installMobileLexiangHint() {
+    try {
+      const MOBILE_BREAKPOINT = 600;
+      const HINT_TEXT =
+        '如果「微信登录」打不开或出现 ERR_UNKNOWN_URL_SCHEME，请改用「其他登录方式」中的手机号或腾讯统一身份登录，或在电脑端完成授权。';
+      if (!document.getElementById('wb-lexiang-mobile-style')) {
+        const style = document.createElement('style');
+        style.id = 'wb-lexiang-mobile-style';
+        style.textContent = `
+.wb-lexiang-m-host{overflow:hidden!important}
+.wb-lexiang-m-host > .lexiang-auth-webview{flex:1 1 0%!important;height:auto!important;min-height:0!important}
+.wb-lexiang-m-hint{flex:0 0 auto;display:flex;flex-direction:column;gap:6px;margin:0 0 8px;padding:9px 10px;border:1px solid rgba(210,150,0,.35);border-radius:8px;background:rgba(210,150,0,.08);font-size:12px;line-height:1.55;color:var(--vscode-foreground,#1f2328)}
+.wb-lexiang-m-hint--dark{background:rgba(255,255,255,.05);color:#e6e6e6}
+.wb-lexiang-m-hint__text{word-break:break-word}
+.wb-lexiang-m-hint__btn{align-self:flex-start;padding:4px 10px;border:1px solid currentColor;border-radius:6px;background:transparent;color:inherit;font-size:12px;cursor:pointer}
+`;
+        (document.head || document.documentElement).appendChild(style);
+      }
+
+      const isDark = () => {
+        if (!document.body) return false;
+        return (
+          document.body.classList.contains('vscode-dark') ||
+          document.body.classList.contains('vscode-high-contrast') ||
+          document.body.classList.contains('dark')
+        );
+      };
+
+      const removeHint = (container) => {
+        const hint = container.querySelector(':scope > .wb-lexiang-m-hint');
+        if (hint && hint.parentNode) hint.parentNode.removeChild(hint);
+      };
+
+      const ensureHint = (container) => {
+        let hint = container.querySelector(':scope > .wb-lexiang-m-hint');
+        if (!hint) {
+          hint = document.createElement('div');
+          hint.className = 'wb-lexiang-m-hint';
+          const text = document.createElement('div');
+          text.className = 'wb-lexiang-m-hint__text';
+          text.textContent = HINT_TEXT;
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'wb-lexiang-m-hint__btn';
+          button.textContent = '刷新授权页';
+          button.addEventListener('click', () => {
+            const frame = container.querySelector('iframe.lexiang-auth-webview');
+            if (!frame) return;
+            frame.src = frame.src;
+          });
+          hint.appendChild(text);
+          hint.appendChild(button);
+          container.insertBefore(hint, container.firstChild);
+        }
+        hint.classList.toggle('wb-lexiang-m-hint--dark', isDark());
+      };
+
+      let scheduled = false;
+      const sync = () => {
         scheduled = false;
         const narrow = window.innerWidth < MOBILE_BREAKPOINT;
-        document.querySelectorAll(EMBEDDED_SELECTOR).forEach((frame) => {
-          if (narrow) fitFrame(frame);
-          else restoreFrame(frame);
+        const containers = document.querySelectorAll('.lexiang-auth-webview-container');
+        containers.forEach((container) => {
+          const frame = container.querySelector('iframe.lexiang-auth-webview');
+          if (!narrow || !frame) {
+            container.classList.remove('wb-lexiang-m-host');
+            removeHint(container);
+            return;
+          }
+          container.classList.add('wb-lexiang-m-host');
+          ensureHint(container);
         });
       };
       const schedule = () => {
         if (scheduled) return;
         scheduled = true;
-        requestAnimationFrame(apply);
+        requestAnimationFrame(sync);
       };
-      const resizeObserver = new ResizeObserver(schedule);
+
       new MutationObserver(schedule).observe(document.documentElement, {
         childList: true,
         subtree: true,
@@ -2670,6 +3488,8 @@
 
   installBillingIframeWorkaround();
   installMobileLayoutFixes();
+  installMobileImaPanel();
+  installMobileLexiangHint();
 
   // The window controls belong to the Electron frame; inside fnOS iframes
   // they are meaningless, so hide them.

@@ -552,13 +552,15 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 
 ## 27. 手机端内嵌窗口与第三方应用显示修复（2026-12-28）
 
-- **现象**：在飞牛 App 内置 WebView（约 360 CSS px 宽）中，WorkBuddy 的设置窗口顶部导航仍按桌面双列竖排；「发现 → 乐享知识库」点击「立即前往授权」后页面被裁切；「发现 → ima」只能看到左侧一小部分，登录入口在右侧不可见。
+- **现象**：在约 360 CSS px 宽的移动 WebView 中，设置窗口顶部导航仍按桌面双列竖排；「发现 → ima」显示为被缩小的桌面页，登录入口尺寸极小/点击后登录失败；「发现 → 乐享知识库」授权页可显示，但移动登录页点「微信登录」后报 `ERR_UNKNOWN_URL_SCHEME`（移动页用 `weixin://dl/business?...` 深链拉起微信）。
 - **根因**：
-  1. 主壳的移动布局由 `useShellLayoutFacts` 按 600px 断点（24px 回滞）计算，`useMobileLayoutBodyClass` 给 `<body>` 加 `wb-mobile-layout`；设置等独立窗口（`window:settings` bootstrap）不跑该 hook，所以窄屏也停留在桌面布局。
-  2. 运行时给 `.layout-window-frame` 写入行内 `min-width:400px`，在 360/390 视口下溢出，乐享授权 iframe `.lexiang-auth-webview` 被撑到 400px 宽而被裁切。
-  3. `ima.qq.com/open-wikis` 是固定 880px 的桌面页面（容器 `min-width:880px; overflow:hidden`），Web 模式下走 `window.__wbWebAdapter` 的 JSAPI 回退，在约 312–352px 的 iframe 内右侧登录区域不可见且无法横向滚动。
-- **实现（`fpk/patched/app/adapter/shim.js`）**：新增 `installMobileLayoutFixes()`（在 shim 末尾调用）：
-  - 窄屏（`innerWidth < 600`，`>= 624` 退出）同步给 `document.body` 加/移除 `wb-mobile-layout`；注入 `@media (max-width:599.98px){.layout-window-frame{min-width:0!important}}` 去掉主壳内联最小宽度。
-  - 对 `iframe.ima-library-view__iframe`：窄屏按 900px 虚拟宽度渲染，以 `transform: scale(contentWidth/900)` 等比缩放放入父容器 padding 区，高度按同一比例补齐，并用 ResizeObserver + MutationObserver + resize 重算；恢复宽屏时清空内联样式并还原父节点 `position`。不修改第三方源码与桌面模式。
-- **验证**：`node --check` 与 `bash tests/adapter/selftest_adapter_p1.sh` 通过；CDP 移动端实测（360×800、UA 模拟 Android WebView，脚手架 `/tmp/mob-harness.mjs` 控制口 9334、拦截 `/_wb/shim.js` 注入本地 shim）：设置窗口 iframe body 含 `wb-mobile-layout`，`settings-navigation` scrollWidth 1815 / clientWidth 336 横向可滚动，内容正常；ima iframe 虚拟宽 900、scale 0.346667，包围盒 312×706，整页含登录按钮可见；乐享授权引导页自适应，OAuth iframe 为 360×770，Logo/微信登录/其他登录方式完整显示；1200px 宽触发 resize 后主体移动类移除且无 transform。宽屏下打开设置窗口仍为桌面布局（900×680、无移动类）。截图：`/tmp/mob-settings360-final2.png`、`/tmp/mob360-ima-final.png`、`/tmp/mob360-lexauth2.png`。
-- **限制与说明**：ima 为第三方桌面版页面，缩放后字号约为原来的 0.35 倍（页面 viewport 未禁用缩放，可双指放大）；若 ima 官方后续提供自适应版本可移除缩放。乐享已授权后的主内容 iframe 未在已登录状态实测，如其固定宽度溢出再补同类处理。部署：root 执行 `bash scripts/p1-hotfix-deploy.sh`。
+  1. 主壳移动布局由 `useShellLayoutFacts` 按 600px 断点（24px 回滞）计算，`useMobileLayoutBodyClass` 给 `<body>` 加 `wb-mobile-layout`；设置等独立窗口不跑该 hook。
+  2. `.layout-window-frame` 行内 `min-width:400px`，360/390 视口下乐享授权 iframe 溢出被裁切。
+  3. `ima.qq.com/open-wikis` 为固定 880px 桌面页面（容器 `min-width:880px`）；普通浏览器 UA 下其宿主桥走占位实现（仅 `WorkBuddy/LearnBuddy` UA 才加载 `WorkBuddyBridge`），无法复用 WorkBuddy 已登录的 ima 授权（daemon `extensions.invoke('ima','authStatus')` 已 authed），因此在 Web 中只能出现「立即登录」；把页面整体等比缩小后字号约 0.35 倍，登录入口仍难用且嵌套登录 iframe 在部分 WebView 中报「页面错误」。
+  4. 乐享移动登录页对微信登录使用深链，普通 WebView 无法处理；页面自身另有「手机号」「腾讯统一身份」入口可正常使用。
+- **实现（`fpk/patched/app/adapter/shim.js`）**：
+  - `installMobileLayoutFixes()`：窄屏（`innerWidth < 600`，`>= 624` 退出）同步 `body.wb-mobile-layout`；注入 `@media (max-width:599.98px){.layout-window-frame{min-width:0!important}}`；不再缩放 ima iframe。
+  - `installMobileImaPanel()`：窄屏且 `.ima-library-view` 可见时挂原生面板 `#wb-ima-mobile-root.wb-ima-m`（顶部返回/标题/新窗口打开/刷新、知识库搜索与库内搜索、面包屑、分组卡片、文件夹与分页、文件预览），容器加 `wb-ima-m-host` 隐藏官方 iframe；宽屏或不可见时卸载（保留状态）。数据通过 `window.wb.extensions.invoke('ima', …)` 调用 `kbList`/`kbSearch`/`filesList`/`filesSearch`/`filesViewUrl`/`filesContent`；预览规则：图片 `download_url`，text/markdown `filesContent`，笔记给提示，PDF/Office 等使用 `preview_url` iframe（顶部提示可在新窗口打开），其余给不支持提示。全部文本用 `textContent` 渲染。
+  - `installMobileLexiangHint()`：窄屏且 `.lexiang-auth-webview-container` 中存在 `iframe.lexiang-auth-webview` 时加 `wb-lexiang-m-host`（iframe 自适应剩余高度）并在顶部插入 `.wb-lexiang-m-hint` 提示（改用「其他登录方式」的手机号或腾讯统一身份，或电脑端授权）与「刷新授权页」按钮；宽屏移除。
+- **验证**：`node --check`、`bash tests/adapter/selftest_adapter_p1.sh` 通过；CDP 移动端（360×800，模拟 Android WebView UA，脚手架 `/tmp/mob-harness.mjs` 控制口 9334 拦截 `/_wb/shim.js` 注入本地 shim）：设置窗口 iframe body 含 `wb-mobile-layout`、导航横向滚动；ima 面板列出个人/共享知识库（even的知识库 30646、小苹果错题本 21、股票 1、IT技术 0），库内搜索「数学」返回 4 条，知识库搜索「IT」命中 IT技术，进入文件夹与图片预览（2322×3370 原图），`表.pdf` 的 `preview_url` iframe 正常渲染，TXT 走 `open-txt` iframe；切到宽屏（700px）时面板卸载、iframe 还原，回到 360px 重新挂载并保留状态；乐享授权 iframe 出现后提示条显示且 iframe 高度 654px（360 视口内完整显示 Logo/微信登录/其他登录方式）。截图：`/tmp/mob-ima-new.png`、`/tmp/mob-ima-kb.png`、`/tmp/mob-ima-img.png`、`/tmp/mob-ima-pdf.png`、`/tmp/mob-lex-auth.png`。
+- **限制与说明**：ima 面板只覆盖知识库浏览、搜索与只读预览，不包含 ima 聊天/上传/编辑；原生面板依赖 ima 扩展 API 的应用层密钥机制（`window.wb.extensions.invoke`），因此手机 WebView 复用 WorkBuddy 已登录的 ima 授权；乐享微信登录深链需实体微信客户端，提示仅引导使用页内其他登录方式（说明文案已确认在移动登录页可见）。桌面模式不受影响。部署：root 执行 `bash scripts/p1-hotfix-deploy.sh`。
