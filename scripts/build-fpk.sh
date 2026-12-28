@@ -241,6 +241,8 @@ RUNTIME_VER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["
 # 4) 运行时补丁 + 符号链接 ---------------------------------------------------
 log "给 runtime/main/server.js 打 OAuth 回调基址补丁"
 python3 "$SCRIPT_DIR/patch_runtime_server.py" "$RUNTIME/main/server.js"
+log "给 runtime/main 打 sandbox-center 启动模式透传补丁"
+python3 "$SCRIPT_DIR/patch_runtime_sandbox_center.py" "$RUNTIME/main"
 log "给 agent-harness-server.js 提高出站消息节点上限"
 python3 "$SCRIPT_DIR/patch_runtime_outbound.py" \
   "$RUNTIME/node_modules/@genie/agent-harness/lib/server/agent-harness-server.js"

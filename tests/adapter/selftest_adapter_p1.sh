@@ -51,6 +51,8 @@ grep -q "window.__wbDiag = report" "$ADAPTER/shim.js" || fail "shim 缺少前端
 grep -Fq -- '--user-agent=${browser_ua}' "$ROOT/fpk/base/cmd/main" || fail "browser UA 启动参数缺失"
 grep -Fq 'WorkBuddy/5.11.8' "$ROOT/fpk/base/cmd/main" || fail "browser UA 缺少 WorkBuddy 标识"
 grep -Fq 'TMPDIR: WB_TMP_DIR' "$ADAPTER/server.mjs" || fail "daemon TMPDIR 隔离缺失"
+grep -Fq "CODEBUDDY_SANDBOX_CENTER_START_MODE" "$ADAPTER/server.mjs" || fail "daemon 未注入 sandbox-center 启动模式"
+grep -Fq "'spawn-if-missing'" "$ADAPTER/server.mjs" || fail "sandbox-center 启动模式默认值缺失"
 grep -Fq "staticIfNoneMatch" "$ADAPTER/server.mjs" || fail "server 缺少 ETag/If-None-Match 304 支持"
 grep -Fq "serveStaticAsset" "$ADAPTER/server.mjs" || fail "server 缺少静态资源 gzip/ETag 公共处理"
 
@@ -66,6 +68,27 @@ echo 'no anchor' > "$TMP/bad.js"
 if python3 "$PATCHER" "$TMP/bad.js" >/dev/null 2>&1; then fail "缺少锚点应失败"; fi
 echo 'const s=Math.min(1e5,e); const s=Math.min(1e5,e);' > "$TMP/dup.js"
 if python3 "$PATCHER" "$TMP/dup.js" >/dev/null 2>&1; then fail "重复锚点应失败"; fi
+
+# patch_runtime_sandbox_center.py：daemon→CLI 透传 START_MODE（两处补丁点）+ 幂等 + 错误路径
+SPATCH="$ROOT/scripts/patch_runtime_sandbox_center.py"
+mkdir -p "$TMP/sandbox-main"
+cat > "$TMP/sandbox-main/sidecar-manager.js" <<'EOF'
+function g(a,s){copyProcessEnv(a,s,[...W,`SANDBOX_CENTER_IPC_ADDRESS`,`OTEL_LOG_RAW_API_BODIES`]);}
+EOF
+cat > "$TMP/sandbox-main/server.js" <<'EOF'
+function h(n,i){for(let e of[...R._,`OTEL_LOG_RAW_API_BODIES`]){let t=n[e];t&&(i[e]=t)}}
+EOF
+python3 "$SPATCH" "$TMP/sandbox-main" >/dev/null || fail "sandbox-center 补丁失败"
+grep -q 'SANDBOX_CENTER_IPC_ADDRESS`,`CODEBUDDY_SANDBOX_CENTER_START_MODE`' "$TMP/sandbox-main/sidecar-manager.js" || fail "sidecar-manager START_MODE 透传未生效"
+grep -q 'CODEBUDDY_SANDBOX_CENTER_START_MODE`,`OTEL_LOG_RAW_API_BODIES`' "$TMP/sandbox-main/server.js" || fail "server START_MODE 透传未生效"
+python3 "$SPATCH" "$TMP/sandbox-main" >/dev/null || fail "sandbox-center 补丁幂等重跑失败"
+mkdir -p "$TMP/sandbox-bad"
+echo 'no anchor' > "$TMP/sandbox-bad/sidecar-manager.js"
+echo 'no anchor' > "$TMP/sandbox-bad/server.js"
+if python3 "$SPATCH" "$TMP/sandbox-bad" >/dev/null 2>&1; then fail "sandbox-center 缺锚点应失败"; fi
+echo 'copyProcessEnv(a,s,[...W,`SANDBOX_CENTER_IPC_ADDRESS`,`OTEL_LOG_RAW_API_BODIES`]);copyProcessEnv(a,s,[...W,`SANDBOX_CENTER_IPC_ADDRESS`,`OTEL_LOG_RAW_API_BODIES`]);' > "$TMP/sandbox-bad/sidecar-manager.js"
+echo 'for(let e of[...R._,`OTEL_LOG_RAW_API_BODIES`]){let t=n[e];t&&(i[e]=t)}' > "$TMP/sandbox-bad/server.js"
+if python3 "$SPATCH" "$TMP/sandbox-bad" >/dev/null 2>&1; then fail "sandbox-center 重复锚点应失败"; fi
 
 # patch_runtime_renderer.py：隐藏 keep-alive 的 Router 兼容补丁 + fallback grant 缓存修复 + lexiang iframe 守卫 + 窄屏运行记录抽屉补丁
 RPATCH="$ROOT/scripts/patch_runtime_renderer.py"
