@@ -564,3 +564,15 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
   - `installMobileLexiangHint()`：窄屏且 `.lexiang-auth-webview-container` 中存在 `iframe.lexiang-auth-webview` 时加 `wb-lexiang-m-host`（iframe 自适应剩余高度）并在顶部插入 `.wb-lexiang-m-hint` 提示（改用「其他登录方式」的手机号或腾讯统一身份，或电脑端授权）与「刷新授权页」按钮；宽屏移除。
 - **验证**：`node --check`、`bash tests/adapter/selftest_adapter_p1.sh` 通过；CDP 移动端（360×800，模拟 Android WebView UA，脚手架 `/tmp/mob-harness.mjs` 控制口 9334 拦截 `/_wb/shim.js` 注入本地 shim）：设置窗口 iframe body 含 `wb-mobile-layout`、导航横向滚动；ima 面板列出个人/共享知识库（even的知识库 30646、小苹果错题本 21、股票 1、IT技术 0），库内搜索「数学」返回 4 条，知识库搜索「IT」命中 IT技术，进入文件夹与图片预览（2322×3370 原图），`表.pdf` 的 `preview_url` iframe 正常渲染，TXT 走 `open-txt` iframe；切到宽屏（700px）时面板卸载、iframe 还原，回到 360px 重新挂载并保留状态；乐享授权 iframe 出现后提示条显示且 iframe 高度 654px（360 视口内完整显示 Logo/微信登录/其他登录方式）。截图：`/tmp/mob-ima-new.png`、`/tmp/mob-ima-kb.png`、`/tmp/mob-ima-img.png`、`/tmp/mob-ima-pdf.png`、`/tmp/mob-lex-auth.png`。
 - **限制与说明**：ima 面板只覆盖知识库浏览、搜索与只读预览，不包含 ima 聊天/上传/编辑；原生面板依赖 ima 扩展 API 的应用层密钥机制（`window.wb.extensions.invoke`），因此手机 WebView 复用 WorkBuddy 已登录的 ima 授权；乐享微信登录深链需实体微信客户端，提示仅引导使用页内其他登录方式（说明文案已确认在移动登录页可见）。桌面模式不受影响。部署：root 执行 `bash scripts/p1-hotfix-deploy.sh`。
+
+## 28. PC 普通浏览器下 ima / 乐享内嵌应用修复（2026-12-28）
+
+- **现象**：用户在 PC 浏览器打开 fnOS 桌面中的 WorkBuddy Web 后，「发现 → ima」显示「出错了 / 重试」（ima 远端页的错误态），「发现 → 乐享知识库」授权 iframe 停在登录页/二维码页；同一台机器用 WorkBuddy 桌面自带 Chromium（UA 含 `WorkBuddy/5.11.8`）打开时 ima 正常。
+- **根因**：
+  1. `ima.qq.com/open-wikis` 的主包按 `navigator.userAgent` 选择宿主桥：仅 `/workbuddy|learnbuddy/i.test(navigator.userAgent)` 时动态加载 `WorkBuddyBridge`（`lib-*.js`），否则加载占位实现。fnOS「WorkBuddy 桌面」的 Chromium 由 `fpk/base/cmd/main` 启动时附带 `--user-agent=... WorkBuddy/5.11.8 ...`；普通 PC 浏览器 UA 不含该标识，无法通过宿主桥拿到 daemon 的 ima 授权（`extensions.invoke('ima','authStatus')` 已 `authed`），只能走远端自己的登录流程，在普通 WebView/浏览器中出现登录页或错误态。`_host=workbuddy` 参数也不能改变 import 分支。
+  2. 乐享授权 iframe 在 Web 模式由 `AuthGuide` 以 `<iframe>` 渲染；PC 浏览器中 OAuth 页面可能停在登录页或重定向后空白，而 §27 的提示条只覆盖窄屏（<600px）。
+- **实现（`fpk/patched/app/adapter/shim.js`）**：
+  - `installMobileImaPanel()`：启用条件由 `innerWidth < 600` 改为 `innerWidth < 600 || !/workbuddy|learnbuddy/i.test(navigator.userAgent)`；非 WorkBuddy UA 在任意宽度都会隐藏官方 iframe（`.wb-ima-m-host iframe.ima-library-view__iframe{display:none}`）并挂载原生面板，桌面宽度下用 `@media (min-width:600px)` 把面板宽度限制为 760px 居中；WorkBuddy 桌面自带 Chromium 在宽屏下仍使用官方 iframe。
+  - `installMobileLexiangHint()`：提示条对宽度不再设门槛；手机宽度使用原提示（微信深链不可用时改用手机号/腾讯统一身份或电脑端授权）+「刷新授权页」；PC 宽度提示在下方完成授权（微信扫码等），并提供「新窗口打开授权页」（`window.open(frame.src, '_blank', 'noopener,noreferrer')`，授权完成后主窗口轮询 `connectorOauthStatus` 自动连接）与「刷新授权页」；`.wb-lexiang-m-host` 保持 iframe `flex:1;height:auto;min-height:0`，PC 下提示条最大 760px 居中。
+- **验证**：普通 UA（HeadlessChrome/154，`/tmp/pc-harness.mjs` 控制口 9335、CDP 9223，拦截 `/_wb/shim.js` 注入本地 shim）：1440×900 打开 发现 → ima：`.wb-ima-m` 挂载、官方 iframe 隐藏、知识库分组（even的知识库 30646、小苹果错题本 21、股票 1、IT技术 0）显示、进入「even的知识库」列出文件夹/Excel/Markdown/Word、md 文件文本预览正常；360×800：布局与移动端一致无横向溢出。乐享：1440 点击「立即前往授权」后容器加 `wb-lexiang-m-host`、提示条 760×92 含两个按钮、iframe 自适应 768px；360 下提示条切换为窄屏文案（仅刷新按钮）、iframe 590px。`node --check` 通过。
+- **说明**：普通浏览器中 ima 仍使用 WorkBuddy 宿主已登录的 ima 授权，不再依赖远端页登录；乐享授权完成后会自动连接。部署：root 执行 `bash scripts/p1-hotfix-deploy.sh`。

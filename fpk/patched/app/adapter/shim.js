@@ -162,10 +162,14 @@
   }
 
   // The ima "知识库" panel embeds https://ima.qq.com/open-wikis in an iframe.
-  // That page is a desktop layout (~880px wide) and on a phone most of it is
-  // clipped, including its login entry.  On narrow viewports we hide the
-  // iframe and draw a native list / search / preview panel on top of it, using
-  // the same host-side extension API (window.wb.extensions.invoke('ima', ...)).
+  // That page chooses its WorkBuddy host bridge by User-Agent and only works
+  // with the host's ima authorization when the UA contains WorkBuddy/LearnBuddy
+  // (the fnOS desktop app's own Chromium).  In an ordinary browser — on a PC
+  // as well as on a phone — it drops to its own login view or an error page.
+  // That page is also a fixed desktop layout (~880px wide) that gets clipped
+  // on a phone.  So unless the UA is WorkBuddy's own, we hide the iframe and
+  // draw a native list / search / preview panel on top of it, using the same
+  // host-side extension API (window.wb.extensions.invoke('ima', ...)).
   function installMobileImaPanel() {
     try {
       const MOBILE_BREAKPOINT = 600;
@@ -243,6 +247,10 @@
 .wb-ima-m--dark .wb-ima-m__notice,.wb-ima-m--dark .wb-ima-m__error{background:rgba(255,255,255,.04)}
 .wb-ima-m-host iframe.ima-library-view__iframe{display:none!important}
 .wb-ima-m-host{position:relative!important}
+@media (min-width:600px){
+  .wb-ima-m{padding:0 24px}
+  .wb-ima-m__bar,.wb-ima-m__search,.wb-ima-m__crumb,.wb-ima-m__scroll{width:100%;max-width:760px;margin-left:auto;margin-right:auto}
+}
 `;
         (document.head || document.documentElement).appendChild(style);
       }
@@ -939,9 +947,13 @@
       let scheduled = false;
       const sync = () => {
         const narrow = window.innerWidth < MOBILE_BREAKPOINT;
+        // Only WorkBuddy's own embedded Chromium carries the UA that loads the
+        // remote page's WorkBuddyBridge; everywhere else use the native panel.
+        const workbuddyUA = /workbuddy|learnbuddy/i.test(navigator.userAgent || '');
+        const useNative = narrow || !workbuddyUA;
         const view = document.querySelector('.ima-library-view');
         const visible = !!view && view.getClientRects().length > 0;
-        if (!narrow || !view || !visible) {
+        if (!useNative || !view || !visible) {
           unmount();
           return;
         }
@@ -967,16 +979,21 @@
     } catch (e) {}
   }
 
-  // lexiang's embedded OAuth page shows a "微信登录" button that opens a
-  // weixin:// deep link; inside an iframe on a phone that is often blocked
-  // (ERR_UNKNOWN_URL_SCHEME).  On narrow screens, add a small banner above the
-  // embedded webview pointing to the other login methods and offering a reload,
-  // so users are not stuck on the browser error page.
+  // lexiang's embedded OAuth page is rendered in an iframe in Web mode.  On a
+  // phone its "微信登录" button opens a weixin:// deep link which the WebView
+  // cannot handle (ERR_UNKNOWN_URL_SCHEME); on a desktop browser the page can
+  // stay on its login screen or go blank after a redirect while the host polls
+  // for the authorization result.  Add a small banner above the embedded page
+  // that explains how to finish authorization and offers fallbacks: the other
+  // login methods on a phone, or opening the authorization URL in a new tab
+  // plus a reload button on a desktop.
   function installMobileLexiangHint() {
     try {
       const MOBILE_BREAKPOINT = 600;
-      const HINT_TEXT =
+      const MOBILE_HINT =
         '如果「微信登录」打不开或出现 ERR_UNKNOWN_URL_SCHEME，请改用「其他登录方式」中的手机号或腾讯统一身份登录，或在电脑端完成授权。';
+      const DESKTOP_HINT =
+        '请在下方完成乐享授权（微信扫码等），授权成功后会自动连接。如果页面空白或一直停在登录页，可以点「新窗口打开授权页」，授权完成后回到这里即可。';
       if (!document.getElementById('wb-lexiang-mobile-style')) {
         const style = document.createElement('style');
         style.id = 'wb-lexiang-mobile-style';
@@ -986,7 +1003,9 @@
 .wb-lexiang-m-hint{flex:0 0 auto;display:flex;flex-direction:column;gap:6px;margin:0 0 8px;padding:9px 10px;border:1px solid rgba(210,150,0,.35);border-radius:8px;background:rgba(210,150,0,.08);font-size:12px;line-height:1.55;color:var(--vscode-foreground,#1f2328)}
 .wb-lexiang-m-hint--dark{background:rgba(255,255,255,.05);color:#e6e6e6}
 .wb-lexiang-m-hint__text{word-break:break-word}
-.wb-lexiang-m-hint__btn{align-self:flex-start;padding:4px 10px;border:1px solid currentColor;border-radius:6px;background:transparent;color:inherit;font-size:12px;cursor:pointer}
+.wb-lexiang-m-hint__actions{display:flex;flex-wrap:wrap;gap:8px}
+.wb-lexiang-m-hint__btn{padding:4px 10px;border:1px solid currentColor;border-radius:6px;background:transparent;color:inherit;font-size:12px;cursor:pointer}
+@media (min-width:600px){.wb-lexiang-m-hint{width:calc(100% - 32px);max-width:760px;margin:0 auto 10px;padding:9px 12px;font-size:13px}}
 `;
         (document.head || document.documentElement).appendChild(style);
       }
@@ -1005,25 +1024,51 @@
         if (hint && hint.parentNode) hint.parentNode.removeChild(hint);
       };
 
-      const ensureHint = (container) => {
-        let hint = container.querySelector(':scope > .wb-lexiang-m-hint');
-        if (!hint) {
-          hint = document.createElement('div');
-          hint.className = 'wb-lexiang-m-hint';
-          const text = document.createElement('div');
-          text.className = 'wb-lexiang-m-hint__text';
-          text.textContent = HINT_TEXT;
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = 'wb-lexiang-m-hint__btn';
-          button.textContent = '刷新授权页';
-          button.addEventListener('click', () => {
+      const buildHint = (container, narrow) => {
+        const hint = document.createElement('div');
+        hint.className = 'wb-lexiang-m-hint';
+        const text = document.createElement('div');
+        text.className = 'wb-lexiang-m-hint__text';
+        text.textContent = narrow ? MOBILE_HINT : DESKTOP_HINT;
+        hint.appendChild(text);
+        const actions = document.createElement('div');
+        actions.className = 'wb-lexiang-m-hint__actions';
+        if (!narrow) {
+          const openButton = document.createElement('button');
+          openButton.type = 'button';
+          openButton.className = 'wb-lexiang-m-hint__btn';
+          openButton.textContent = '新窗口打开授权页';
+          openButton.addEventListener('click', () => {
             const frame = container.querySelector('iframe.lexiang-auth-webview');
-            if (!frame) return;
-            frame.src = frame.src;
+            if (!frame || !frame.src) return;
+            window.open(frame.src, '_blank', 'noopener,noreferrer');
           });
-          hint.appendChild(text);
-          hint.appendChild(button);
+          actions.appendChild(openButton);
+        }
+        const reloadButton = document.createElement('button');
+        reloadButton.type = 'button';
+        reloadButton.className = 'wb-lexiang-m-hint__btn';
+        reloadButton.textContent = '刷新授权页';
+        reloadButton.addEventListener('click', () => {
+          const frame = container.querySelector('iframe.lexiang-auth-webview');
+          if (!frame) return;
+          frame.src = frame.src;
+        });
+        actions.appendChild(reloadButton);
+        hint.appendChild(actions);
+        return hint;
+      };
+
+      const ensureHint = (container) => {
+        const mode = window.innerWidth < MOBILE_BREAKPOINT ? 'narrow' : 'wide';
+        let hint = container.querySelector(':scope > .wb-lexiang-m-hint');
+        if (hint && hint.getAttribute('data-mode') !== mode) {
+          hint.parentNode.removeChild(hint);
+          hint = null;
+        }
+        if (!hint) {
+          hint = buildHint(container, mode === 'narrow');
+          hint.setAttribute('data-mode', mode);
           container.insertBefore(hint, container.firstChild);
         }
         hint.classList.toggle('wb-lexiang-m-hint--dark', isDark());
@@ -1032,11 +1077,10 @@
       let scheduled = false;
       const sync = () => {
         scheduled = false;
-        const narrow = window.innerWidth < MOBILE_BREAKPOINT;
         const containers = document.querySelectorAll('.lexiang-auth-webview-container');
         containers.forEach((container) => {
           const frame = container.querySelector('iframe.lexiang-auth-webview');
-          if (!narrow || !frame) {
+          if (!frame) {
             container.classList.remove('wb-lexiang-m-host');
             removeHint(container);
             return;

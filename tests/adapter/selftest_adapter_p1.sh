@@ -41,6 +41,8 @@ grep -Fq "installMobileImaPanel" "$ADAPTER/shim.js" || fail "shim 缺少手机�
 grep -Fq "wb-ima-m-host iframe.ima-library-view__iframe" "$ADAPTER/shim.js" || fail "shim 缺少 ima 原生面板隐藏 iframe 样式"
 grep -Fq "installMobileLexiangHint" "$ADAPTER/shim.js" || fail "shim 缺少手机端乐享登录提示"
 grep -Fq "wb-lexiang-m-hint" "$ADAPTER/shim.js" || fail "shim 缺少乐享提示条样式"
+grep -Fq "const workbuddyUA = /workbuddy|learnbuddy/i.test(navigator.userAgent || '')" "$ADAPTER/shim.js" || fail "shim 缺少普通浏览器 UA 判定"
+grep -Fq "新窗口打开授权页" "$ADAPTER/shim.js" || fail "shim 缺少乐享新窗口打开授权页按钮"
 grep -Fq "window.__WB_LOG_DIR__" "$ADAPTER/server.mjs" || fail "server 未注入日志目录"
 grep -q "tokenPrefix}/_wb/ext/" "$ADAPTER/server.mjs" || fail "扩展资源 URL 未带 token 路径"
 grep -q "wb-cover://cover/?u=" "$ADAPTER/shim.js" || fail "shim 缺少 wb-cover 还原"
