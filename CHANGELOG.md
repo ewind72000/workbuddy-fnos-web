@@ -5,6 +5,7 @@
 ## v5.11.8 修订 — 2026-12-27（未发布）
 
 ### 修正（2026-12-28）
+- 修复 Web 模式顶栏搜索按钮与导航栏菜单无反应（2026-12-28）：普通浏览器中缺失 Electron 主进程的窗口管理能力，搜索按钮调用 `wb.windows.open({appId:'global-search'})` 无 handler，菜单「关于/设置/诊断工具/资源占用/编辑」等命令经 host bridge 或 daemon transport 的 `executeMenuCommand` 通道后无应答。`fpk/patched/app/adapter/shim.js` 新增 `createWebWindowManager`（本地窗口层：global-search/settings 等独立窗口 iframe，单实例复用、窗口画布/任务栏/拖动/缩放、最小化/最大化/关闭/焦点、`wb:windows:*` 请求与 opened/closed/stateChanged/message 事件、`navigate`/`postMessage`/`consumeMessages`/`ackMessage`、`getInitialPayload`），并补齐 `window.__wbHostMenuCommand` 与 `executeMenuCommand` 本地处理（设置、关于、检查更新提示、帮助文档、诊断工具、意见反馈、打开服务器日志目录、资源占用、编辑撤销/重做/剪切/复制/粘贴/全选）；`server.mjs` 将 `LOG_FOLDER` 注入 shim 供「打开日志目录」提示。CDP 9222 实测搜索、设置、关于、诊断工具、资源占用、日志目录、意见反馈、编辑菜单通过，详见 `docs/dual-mode-plan.md` §26。
 - 修复 PC 浏览器慢网环境下 WorkBuddy 显示「启动失败 / 重启」弹窗（2026-12-28）：根因是骨架页 `skeleton/skeleton-bootstrap.js` 的 25 秒启动看门狗，而首屏约 47.75MB / 801 个请求的渲染资产未压缩（本地 6.56s 才移除骨架），慢网加载超过 25 秒即误报。`fpk/patched/app/adapter/server.mjs` 新增静态资源内容协商：文本类资产（js/css/html/json/svg/map/txt 等，≥1KB）按需 gzip（按 size+mtime 缓存，上限 48MB）并输出弱 ETag，`If-None-Match` 命中直接 304，保留 `Cache-Control: no-cache` 与 `Vary: Accept-Encoding`，覆盖 renderer 资产与 `/_wb/ext/` 两处静态服务；`scripts/patch_runtime_renderer.py` 新增骨架页补丁（Web 适配层 `window.__wbWebAdapter` 下 25s → 120s，桌面模式不变）；`scripts/p1-hotfix-deploy.sh` 备份骨架页并回收属主；新增 `tests/adapter/selftest_static_assets.mjs` 验证 gzip/304/明文/HEAD，自测脚本同步覆盖。详见 `docs/dual-mode-plan.md` §25。
 
 ### 修正

@@ -1328,7 +1328,8 @@ async function serveIndex(res, withCookie) {
   let html = await fsp.readFile(path.join(UI_ROOT, 'index.html'), 'utf8');
   // 注入真实的 profile configDir，避免 shim.js 把 /data/.workbuddy 写死。
   const configLiteral = JSON.stringify(PROFILE_DIR).replace(/</g, '\\u003c');
-  const shim = `<script>window.__WB_CONFIG_DIR__=${configLiteral};</script>\n  <script src="/_wb/shim.js"></script>`;
+  const logFolderLiteral = JSON.stringify(LOG_FOLDER).replace(/</g, '\\u003c');
+  const shim = `<script>window.__WB_CONFIG_DIR__=${configLiteral};window.__WB_LOG_DIR__=${logFolderLiteral};</script>\n  <script src="/_wb/shim.js"></script>`;
   if (html.includes('<head>')) html = html.replace('<head>', `<head>\n  ${shim}`);
   else html = shim + html;
   const headers = { 'Content-Type': MIME_TYPES['.html'], 'Cache-Control': 'no-store' };

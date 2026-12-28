@@ -488,9 +488,10 @@
   // 6. Host bridge: request/response channel over WebSocket mode=host
   // ---------------------------------------------------------------------------
   class HostBridge {
-    constructor(urlForMode, router) {
+    constructor(urlForMode, router, localInvoke) {
       this.urlForMode = urlForMode;
       this.router = router;
+      this.localInvoke = typeof localInvoke === 'function' ? localInvoke : null;
       this.socket = null;
       this.ready = false;
       this.sequence = 0;
@@ -570,6 +571,19 @@
       const context = callArgs[1];
       const args = callArgs.slice(2);
 
+      if (this.localInvoke) {
+        try {
+          const handled = this.localInvoke(channel, context, args);
+          if (handled && handled.handled) {
+            return Promise.resolve(handled.result).catch((err) => {
+              throw err instanceof Error ? err : new Error(String(err));
+            });
+          }
+        } catch (err) {
+          return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+
       this.ensureSocket();
       const id = 'host-' + (++this.sequence) + '-' + generateUid();
 
@@ -587,6 +601,1244 @@
           this.outbox.push(message);
         }
       });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6.5 Web window manager: browser-side emulation of the Electron
+  //     wb.windows / menu bridge (child window apps are same-origin iframes)
+  // ---------------------------------------------------------------------------
+  const WEB_WINDOW_QUERY = new URLSearchParams(location.search);
+  const WEB_CHILD_WINDOW_ID = WEB_WINDOW_QUERY.get('windowId') || '';
+  const WEB_CHILD_APP_ID =
+    WEB_WINDOW_QUERY.get('windowAppId') || WEB_WINDOW_QUERY.get('windowKind') || '';
+  const IS_WEB_CHILD_WINDOW =
+    window.parent !== window && !!WEB_CHILD_WINDOW_ID && !!WEB_CHILD_APP_ID;
+  const WEB_TARGET_ORIGIN =
+    location.origin && location.origin !== 'null' ? location.origin : '*';
+
+  function extractBridgeEventName(args) {
+    for (const value of args || []) {
+      if (typeof value === 'string' && value.indexOf('wb:') === 0) return value;
+    }
+    return args && typeof args[0] === 'string' ? args[0] : '';
+  }
+
+  function createParentWindowClient({ router, selfWindowId }) {
+    const pending = new Map();
+    let sequence = 0;
+    const origin = WEB_TARGET_ORIGIN;
+
+    window.addEventListener('message', (event) => {
+      if (event.source !== window.parent) return;
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.__wbWindowsRpcResult === true) {
+        const waiter = pending.get(data.id);
+        if (!waiter) return;
+        pending.delete(data.id);
+        clearTimeout(waiter.timer);
+        if (data.ok) waiter.resolve(data.result);
+        else waiter.reject(new Error(data.error || 'window bridge request failed'));
+        return;
+      }
+
+      if (data.__wbWindowsEvent === true && typeof data.event === 'string') {
+        router.route('wb:event', { event: data.event, payload: data.payload });
+      }
+    });
+
+    function request(method, args) {
+      return new Promise((resolve, reject) => {
+        const id = 'wbrpc-' + (++sequence) + '-' + generateUid();
+        const timer = setTimeout(() => {
+          if (!pending.has(id)) return;
+          pending.delete(id);
+          reject(new Error('window bridge request timed out'));
+        }, 15000);
+        pending.set(id, { resolve, reject, timer });
+        try {
+          window.parent.postMessage(
+            {
+              __wbWindowsRpc: true,
+              id,
+              windowId: selfWindowId,
+              method,
+              args: Array.isArray(args) ? args : [],
+            },
+            origin
+          );
+        } catch (err) {
+          clearTimeout(timer);
+          pending.delete(id);
+          reject(err);
+        }
+      });
+    }
+
+    return {
+      windowId: selfWindowId,
+      request,
+      invokeWindow(method, args) {
+        const payload = Array.isArray(args) ? args : [];
+        if (method === 'executeMenuCommand') {
+          return request('executeMenuCommand', payload);
+        }
+        return request('wb.windows', [method, payload]);
+      },
+    };
+  }
+
+  function createWebWindowManager({ router }) {
+    const MAIN_ID = 'main';
+    const WINDOW_APP_DEFAULTS = {
+      'global-search': { width: 800, height: 640, single: true, title: 'WorkBuddy 搜索' },
+      settings: { width: 900, height: 680, single: true, title: '设置' },
+      conversation: { width: 640, height: 800, single: true, title: 'WorkBuddy' },
+      'developer-profile': { width: 640, height: 720, single: true, title: '开发者资料' },
+      'image-viewer': { width: 960, height: 720, single: true, title: '图片查看' },
+      office: { width: 1440, height: 900, single: false, title: '办公文档' },
+      'buddy-app': { width: 1440, height: 852, single: false, title: 'Buddy App' },
+      'im-reaction-users': { width: 320, height: 322, single: false, title: '表情回应' },
+      'im-merge-detail': { width: 560, height: 720, single: false, title: '合并详情' },
+      'wechat-chat-history': { width: 560, height: 720, single: false, title: '聊天记录' },
+      demo: { width: 760, height: 680, single: false, title: 'Demo' },
+    };
+
+    const windows = new Map();
+    const mainWindow = {
+      windowId: MAIN_ID,
+      appId: MAIN_ID,
+      ownerModuleId: MAIN_ID,
+      businessId: undefined,
+      openedAt: Date.now(),
+      lastActiveAt: Date.now(),
+      lastOpenParams: undefined,
+      sessionState: undefined,
+      queue: [],
+      isMain: true,
+      closed: false,
+      minimized: false,
+      maximized: false,
+      fullscreen: false,
+      alwaysOnTop: false,
+    };
+    windows.set(MAIN_ID, mainWindow);
+
+    let layer = null;
+    let taskbar = null;
+    let zCounter = 100;
+    let nativeIdCounter = 0;
+    let lastFocusedEditable = null;
+
+    function appConfig(appId) {
+      return (
+        WINDOW_APP_DEFAULTS[appId] || {
+          width: 800,
+          height: 600,
+          single: false,
+          title: 'WorkBuddy',
+        }
+      );
+    }
+
+    function errorResult(message, code) {
+      return { __wbError: true, message, code };
+    }
+
+    function injectStyles() {
+      if (document.getElementById('wb-web-windows-style')) return;
+      const style = document.createElement('style');
+      style.id = 'wb-web-windows-style';
+      style.textContent = [
+        '#wb-web-window-layer{position:fixed;inset:0;z-index:2147482000;pointer-events:none;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}',
+        '.wb-web-window{position:absolute;display:flex;flex-direction:column;pointer-events:auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 18px 60px rgba(0,0,0,.34),0 0 0 1px rgba(0,0,0,.12);animation:wb-web-window-in .16s ease-out}',
+        '.wb-web-window-frame{flex:1;width:100%;height:100%;border:0;background:#fff}',
+        '.wb-web-window-minimized{display:none!important}',
+        '.wb-web-window-maximized,.wb-web-window-fullscreen{left:0!important;top:0!important;width:100vw!important;height:100vh!important;border-radius:0!important}',
+        '@keyframes wb-web-window-in{from{opacity:0;transform:translateY(8px) scale(.985)}to{opacity:1;transform:none}}',
+        '#wb-web-window-taskbar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:2147482500;display:none;gap:8px;align-items:center;padding:6px;border-radius:10px;background:rgba(24,24,28,.82);backdrop-filter:blur(8px);box-shadow:0 8px 24px rgba(0,0,0,.3)}',
+        '.wb-web-taskbar-chip{display:inline-flex;align-items:center;gap:8px;border:0;border-radius:7px;padding:6px 10px;background:rgba(255,255,255,.14);color:#fff;font:13px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;cursor:pointer;max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.wb-web-taskbar-chip:hover{background:rgba(255,255,255,.24)}',
+        '.wb-web-taskbar-close{font-size:15px;line-height:1;opacity:.75;padding:0 2px}',
+        '.wb-web-taskbar-close:hover{opacity:1}',
+        '#wb-web-toast-host{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:2147483600;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}',
+        '.wb-web-toast{max-width:min(560px,86vw);padding:10px 16px;border-radius:9px;background:rgba(24,24,28,.92);color:#fff;font:13.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.3);transition:opacity .25s,transform .25s}',
+        '.wb-web-toast-out{opacity:0;transform:translateY(6px)}',
+        '.wb-web-modal-overlay{position:fixed;inset:0;z-index:2147483700;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.32);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}',
+        '.wb-web-modal{width:min(460px,88vw);background:#fff;border-radius:12px;box-shadow:0 24px 70px rgba(0,0,0,.35);overflow:hidden;color:#1f2329}',
+        '.wb-web-modal-title{padding:16px 20px 4px;font-size:16px;font-weight:600}',
+        '.wb-web-modal-body{padding:10px 20px 4px;font-size:13px;line-height:1.7;color:#4b5563;white-space:pre-line;word-break:break-word}',
+        '.wb-web-modal-actions{display:flex;justify-content:flex-end;padding:14px 20px 16px}',
+        '.wb-web-modal-button{border:0;border-radius:7px;padding:7px 18px;background:#006eff;color:#fff;font-size:13px;cursor:pointer}',
+        '.wb-web-modal-button:hover{background:#0059d6}',
+      ].join('\n');
+      (document.head || document.documentElement).appendChild(style);
+    }
+
+    function ensureLayer() {
+      if (layer && layer.isConnected) return layer;
+      const root = document.body || document.documentElement;
+      if (!root) return null;
+      injectStyles();
+      layer = document.createElement('div');
+      layer.id = 'wb-web-window-layer';
+      root.appendChild(layer);
+      taskbar = document.createElement('div');
+      taskbar.id = 'wb-web-window-taskbar';
+      root.appendChild(taskbar);
+      return layer;
+    }
+
+    function showToast(message) {
+      try {
+        injectStyles();
+        const root = document.body || document.documentElement;
+        if (!root) return;
+        let host = document.getElementById('wb-web-toast-host');
+        if (!host) {
+          host = document.createElement('div');
+          host.id = 'wb-web-toast-host';
+          root.appendChild(host);
+        }
+        const toast = document.createElement('div');
+        toast.className = 'wb-web-toast';
+        toast.setAttribute('role', 'status');
+        toast.textContent = message;
+        host.appendChild(toast);
+        setTimeout(() => {
+          toast.classList.add('wb-web-toast-out');
+          setTimeout(() => toast.remove(), 280);
+        }, 3600);
+      } catch (e) {}
+    }
+
+    function showAboutDialog() {
+      try {
+        injectStyles();
+        const root = document.body || document.documentElement;
+        if (!root) return;
+        const overlay = document.createElement('div');
+        overlay.className = 'wb-web-modal-overlay';
+        const box = document.createElement('div');
+        box.className = 'wb-web-modal';
+        box.setAttribute('role', 'dialog');
+        box.setAttribute('aria-modal', 'true');
+        box.setAttribute('aria-label', '关于 WorkBuddy');
+        const title = document.createElement('div');
+        title.className = 'wb-web-modal-title';
+        title.textContent = '关于 WorkBuddy';
+        const body = document.createElement('div');
+        body.className = 'wb-web-modal-body';
+        body.textContent =
+          'WorkBuddy ' +
+          VERSION +
+          '\nWeb 模式（workbuddy-fnos-web）\n运行环境：' +
+          (navigator.userAgent || '浏览器');
+        const actions = document.createElement('div');
+        actions.className = 'wb-web-modal-actions';
+        const ok = document.createElement('button');
+        ok.type = 'button';
+        ok.className = 'wb-web-modal-button';
+        ok.textContent = '确定';
+        const onKey = (event) => {
+          if (event.key === 'Escape') close();
+        };
+        const close = () => {
+          overlay.remove();
+          document.removeEventListener('keydown', onKey, true);
+        };
+        ok.addEventListener('click', close);
+        overlay.addEventListener('click', (event) => {
+          if (event.target === overlay) close();
+        });
+        document.addEventListener('keydown', onKey, true);
+        actions.appendChild(ok);
+        box.appendChild(title);
+        box.appendChild(body);
+        box.appendChild(actions);
+        overlay.appendChild(box);
+        root.appendChild(overlay);
+        try {
+          ok.focus();
+        } catch (e) {}
+      } catch (e) {}
+    }
+
+    function resolveLogsDir() {
+      if (typeof window.__WB_LOG_DIR__ === 'string' && window.__WB_LOG_DIR__) {
+        return window.__WB_LOG_DIR__;
+      }
+      const dir = String(CONFIG_DIR || '');
+      const stripped = dir.replace(/[\\/]\.workbuddy[\\/]?$/, '');
+      if (stripped !== dir) return stripped + '/logs';
+      const idx = Math.max(dir.lastIndexOf('/'), dir.lastIndexOf('\\'));
+      return idx > 0 ? dir.slice(0, idx) + '/logs' : dir + '/logs';
+    }
+
+    function buildAppUrl(win) {
+      const cfg = appConfig(win.appId);
+      const params = new URLSearchParams();
+      params.set('windowAppId', win.appId);
+      params.set('windowKind', win.appId);
+      params.set('windowId', win.windowId);
+      params.set('windowPreset', 'utility');
+      params.set('windowControls', 'close,minimize,maximize');
+      params.set('windowControlPosition', 'platform-default');
+      params.set('windowCreatedAt', String(win.openedAt));
+      if (ACCESS_TOKEN) params.set('token', ACCESS_TOKEN);
+      void cfg;
+      return location.pathname + '?' + params.toString();
+    }
+
+    function refreshTaskbar() {
+      if (!taskbar) return;
+      const minimized = [];
+      for (const win of windows.values()) {
+        if (!win.isMain && !win.closed && win.minimized) minimized.push(win);
+      }
+      taskbar.textContent = '';
+      if (!minimized.length) {
+        taskbar.style.display = 'none';
+        return;
+      }
+      taskbar.style.display = 'flex';
+      for (const win of minimized) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'wb-web-taskbar-chip';
+        chip.title = '恢复窗口';
+        const label = document.createElement('span');
+        label.textContent = appConfig(win.appId).title || win.appId;
+        const close = document.createElement('span');
+        close.className = 'wb-web-taskbar-close';
+        close.textContent = '×';
+        close.title = '关闭';
+        close.addEventListener('click', (event) => {
+          event.stopPropagation();
+          closeWindow(win.windowId);
+        });
+        chip.addEventListener('click', () => focusWindow(win.windowId));
+        chip.appendChild(label);
+        chip.appendChild(close);
+        taskbar.appendChild(chip);
+      }
+    }
+
+    function applyWindowState(win) {
+      const el = win.el;
+      if (!el) return;
+      el.classList.toggle('wb-web-window-minimized', !!win.minimized);
+      el.classList.toggle('wb-web-window-maximized', !!win.maximized);
+      el.classList.toggle('wb-web-window-fullscreen', !!win.fullscreen);
+      el.style.zIndex = String(win.zIndex || 101);
+      if (win.maximized || win.fullscreen) return;
+      if (win.rect) {
+        el.style.left = win.rect.left + 'px';
+        el.style.top = win.rect.top + 'px';
+        el.style.width = win.rect.width + 'px';
+        el.style.height = win.rect.height + 'px';
+      }
+    }
+
+    function placeWindow(win) {
+      const cfg = appConfig(win.appId);
+      const vw = Math.max(320, window.innerWidth || 1280);
+      const vh = Math.max(240, window.innerHeight || 800);
+      const width = Math.min(cfg.width || 800, Math.max(320, vw - 24));
+      const height = Math.min(cfg.height || 600, Math.max(220, vh - 24));
+      const offset = (nativeIdCounter % 6) * 24;
+      const rawLeft = Math.round((vw - width) / 2 + offset - 36);
+      const rawTop = Math.round((vh - height) / 2 + offset - 24);
+      const left = Math.max(8, Math.min(vw - width - 8, rawLeft));
+      const top = Math.max(8, Math.min(vh - height - 8, rawTop));
+      win.rect = { left, top, width, height };
+    }
+
+    function createWindowDom(win) {
+      const targetLayer = ensureLayer();
+      if (!targetLayer) return;
+      const cfg = appConfig(win.appId);
+      const el = document.createElement('div');
+      el.className = 'wb-web-window';
+      el.dataset.windowId = win.windowId;
+      el.dataset.appId = win.appId;
+      el.style.zIndex = String(win.zIndex || 101);
+      placeWindow(win);
+
+      const iframe = document.createElement('iframe');
+      iframe.className = 'wb-web-window-frame';
+      iframe.title = cfg.title || 'WorkBuddy';
+      iframe.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen');
+      iframe.src = buildAppUrl(win);
+      iframe.addEventListener('load', () => {
+        win.loaded = true;
+        win.lastActiveAt = Date.now();
+      });
+      el.appendChild(iframe);
+      el.addEventListener(
+        'pointerdown',
+        () => {
+          focusWindow(win.windowId);
+        },
+        true
+      );
+      targetLayer.appendChild(el);
+      win.el = el;
+      win.iframe = iframe;
+      applyWindowState(win);
+    }
+
+    function pruneQueue(win) {
+      if (!win.queue.length) return;
+      const now = Date.now();
+      win.queue = win.queue.filter((item) => item.expiresAt > now);
+    }
+
+    function postToChild(win, data) {
+      if (!win.iframe) return;
+      try {
+        const target = win.iframe.contentWindow;
+        if (target) target.postMessage(data, WEB_TARGET_ORIGIN);
+      } catch (e) {}
+    }
+
+    function dispatchDelivery(win, delivery) {
+      if (win.isMain) {
+        router.route('wb:event', { event: 'wb:windows:message', payload: delivery });
+      } else {
+        postToChild(win, {
+          __wbWindowsEvent: true,
+          event: 'wb:windows:message',
+          payload: delivery,
+        });
+      }
+    }
+
+    function enqueueDelivery(targetWindowId, kind, payload, options) {
+      const target = windows.get(targetWindowId);
+      if (!target || target.closed) return undefined;
+      pruneQueue(target);
+      const now = Date.now();
+      const opts = options || {};
+      const delivery = {
+        deliveryId: 'window-message:' + generateUid(),
+        targetWindowId,
+        kind,
+        payload,
+        createdAt: now,
+        expiresAt: now + 5 * 60 * 1000,
+      };
+      if (opts.sourceWindowId) delivery.sourceWindowId = opts.sourceWindowId;
+      if (opts.channel) delivery.channel = opts.channel;
+      if (target.queue.length >= 100) target.queue.shift();
+      target.queue.push(delivery);
+      dispatchDelivery(target, delivery);
+      return delivery;
+    }
+
+    function broadcastWindowEvent(event, payload) {
+      router.route('wb:event', { event, payload });
+      for (const win of windows.values()) {
+        if (win.isMain || win.closed) continue;
+        postToChild(win, { __wbWindowsEvent: true, event, payload });
+      }
+    }
+
+    function focusWindow(windowId) {
+      let target = null;
+      if (typeof windowId === 'number') {
+        for (const win of windows.values()) {
+          if (win.nativeWindowId === windowId && !win.closed) {
+            target = win;
+            break;
+          }
+        }
+      } else if (typeof windowId === 'string') {
+        target = windows.get(windowId) || null;
+      }
+      if (!target || target.closed) return false;
+      if (target.isMain) {
+        target.lastActiveAt = Date.now();
+        // Desktop 里主窗口置前后会盖住其它窗口；Web 模式里子窗口是浮层，
+        // 用最小化模拟“主窗口回到最前”，子窗口仍在任务栏里可恢复。
+        let minimizedAny = false;
+        for (const other of windows.values()) {
+          if (other.isMain || other.closed || other.minimized) continue;
+          other.minimized = true;
+          applyWindowState(other);
+          minimizedAny = true;
+        }
+        if (minimizedAny) refreshTaskbar();
+        try {
+          window.focus();
+        } catch (e) {}
+        return true;
+      }
+      if (target.minimized) {
+        target.minimized = false;
+        refreshTaskbar();
+      }
+      target.lastActiveAt = Date.now();
+      target.zIndex = ++zCounter + 100;
+      applyWindowState(target);
+      try {
+        if (target.iframe && target.iframe.contentWindow) target.iframe.contentWindow.focus();
+      } catch (e) {}
+      return true;
+    }
+
+    function closeWindow(windowId) {
+      const win = windows.get(windowId);
+      if (!win || win.closed) return false;
+      win.closed = true;
+      if (win.el && win.el.parentNode) win.el.parentNode.removeChild(win.el);
+      if (win.iframe && win.iframe.parentNode) win.iframe.parentNode.removeChild(win.iframe);
+      win.el = null;
+      win.iframe = null;
+      windows.delete(windowId);
+      refreshTaskbar();
+      broadcastWindowEvent('wb:windows:closed', {
+        type: 'closed',
+        windowId: win.windowId,
+        appId: win.appId,
+        ownerModuleId: win.ownerModuleId,
+      });
+      return true;
+    }
+
+    function listWindows(filter) {
+      const wanted =
+        filter && typeof filter === 'object' ? filter.appId ?? filter.kind : undefined;
+      const result = [];
+      for (const win of windows.values()) {
+        if (win.closed) continue;
+        if (wanted && win.appId !== wanted) continue;
+        result.push({
+          windowId: win.windowId,
+          appId: win.appId,
+          ownerModuleId: win.ownerModuleId,
+          businessId: win.businessId,
+          openedAt: win.openedAt,
+          lastActiveAt: win.lastActiveAt,
+        });
+      }
+      return result;
+    }
+
+    function resolveTarget(target) {
+      if (!target || typeof target !== 'object') return null;
+      if (typeof target.windowId === 'string' || typeof target.windowId === 'number') {
+        const byId = windows.get(String(target.windowId));
+        if (byId && !byId.closed) return byId;
+        return null;
+      }
+      if (typeof target.appId === 'string') {
+        let best = null;
+        for (const win of windows.values()) {
+          if (win.closed || win.appId !== target.appId) continue;
+          if (!best || win.lastActiveAt > best.lastActiveAt) best = win;
+        }
+        return best;
+      }
+      return null;
+    }
+
+    function openApp(params, senderWindowId) {
+      if (!params || typeof params !== 'object' || Array.isArray(params)) {
+        return errorResult('open requires params object', 'INVALID_ARGUMENT');
+      }
+      const hasUrl = typeof params.url === 'string' && params.url.length > 0;
+      const appId = typeof params.appId === 'string' ? params.appId : '';
+      if (hasUrl === !!appId) {
+        return errorResult('open requires exactly one of appId or url', 'INVALID_ARGUMENT');
+      }
+      if (hasUrl) {
+        return errorResult('Web 模式暂不支持通过 url 打开扩展窗口', 'NOT_SUPPORTED');
+      }
+      if (appId === 'extension-url') {
+        return errorResult(`${appId} is an internal WindowApp`, 'PERMISSION_DENIED');
+      }
+      if (appId === MAIN_ID) {
+        focusWindow(MAIN_ID);
+        return { windowId: MAIN_ID, appId: MAIN_ID, ownerModuleId: MAIN_ID, reused: true };
+      }
+
+      const cfg = appConfig(appId);
+      if (cfg.single) {
+        let existing = null;
+        for (const win of windows.values()) {
+          if (!win.isMain && !win.closed && win.appId === appId) {
+            existing = win;
+            break;
+          }
+        }
+        if (existing) {
+          existing.lastOpenParams = params.params;
+          existing.lastActiveAt = Date.now();
+          enqueueDelivery(existing.windowId, 'open', params.params, {
+            sourceWindowId: senderWindowId,
+          });
+          focusWindow(existing.windowId);
+          return {
+            windowId: existing.windowId,
+            appId,
+            ownerModuleId: appId,
+            reused: true,
+          };
+        }
+      }
+
+      nativeIdCounter += 1;
+      const openedAt = Date.now();
+      const windowId = 'window:' + appId + ':' + generateUid();
+      const win = {
+        windowId,
+        nativeWindowId: nativeIdCounter,
+        appId,
+        ownerModuleId: appId,
+        businessId: params.businessId,
+        openedAt,
+        lastActiveAt: openedAt,
+        lastOpenParams: params.params,
+        sessionState: undefined,
+        queue: [],
+        isMain: false,
+        closed: false,
+        minimized: false,
+        maximized: false,
+        fullscreen: false,
+        alwaysOnTop: false,
+        loaded: false,
+        zIndex: ++zCounter + 100,
+      };
+      windows.set(windowId, win);
+      createWindowDom(win);
+      focusWindow(windowId);
+      broadcastWindowEvent('wb:windows:opened', {
+        type: 'opened',
+        windowId,
+        appId,
+        ownerModuleId: appId,
+        reused: false,
+      });
+      return { windowId, appId, ownerModuleId: appId, reused: false };
+    }
+
+    function navigate(params, senderWindowId) {
+      if (
+        !params ||
+        typeof params !== 'object' ||
+        !params.target ||
+        typeof params.target !== 'object' ||
+        typeof params.route !== 'string' ||
+        !params.route
+      ) {
+        return errorResult(
+          'navigate requires target and non-empty route',
+          'INVALID_ARGUMENT'
+        );
+      }
+      let target = resolveTarget(params.target);
+      let reused = false;
+      if (
+        !target &&
+        params.createIfMissing &&
+        typeof params.target.appId === 'string' &&
+        params.target.appId
+      ) {
+        const opened = openApp({ appId: params.target.appId }, senderWindowId);
+        if (opened && opened.__wbError) return opened;
+        target = windows.get(opened.windowId) || null;
+        reused = !!opened.reused;
+      }
+      if (!target) return errorResult('navigate target not found', 'NOT_FOUND');
+      enqueueDelivery(
+        target.windowId,
+        'navigate',
+        { route: params.route, payload: params.payload },
+        { sourceWindowId: senderWindowId }
+      );
+      focusWindow(target.windowId);
+      return {
+        windowId: target.windowId,
+        appId: target.appId,
+        ownerModuleId: target.ownerModuleId,
+        reused,
+      };
+    }
+
+    function postMessage(params, senderWindowId) {
+      if (
+        !params ||
+        typeof params !== 'object' ||
+        !params.target ||
+        typeof params.target !== 'object' ||
+        typeof params.channel !== 'string' ||
+        !params.channel
+      ) {
+        return errorResult(
+          'postMessage requires target and non-empty channel',
+          'INVALID_ARGUMENT'
+        );
+      }
+      const target = resolveTarget(params.target);
+      if (!target) return errorResult('postMessage target not found', 'NOT_FOUND');
+      enqueueDelivery(target.windowId, 'message', params.payload, {
+        sourceWindowId: senderWindowId,
+        channel: params.channel,
+      });
+      return { ok: true };
+    }
+
+    function consumeMessages(senderId) {
+      const win = windows.get(senderId);
+      if (!win || win.closed) return errorResult('window not registered', 'NOT_FOUND');
+      pruneQueue(win);
+      return win.queue.slice();
+    }
+
+    function ackMessage(senderId, deliveryId) {
+      if (typeof deliveryId !== 'string' || !deliveryId) {
+        return errorResult('deliveryId is required', 'INVALID_ARGUMENT');
+      }
+      const win = windows.get(senderId);
+      if (!win || win.closed) return errorResult('window not registered', 'NOT_FOUND');
+      const index = win.queue.findIndex((item) => item.deliveryId === deliveryId);
+      if (index < 0) return false;
+      win.queue.splice(index, 1);
+      return true;
+    }
+
+    function invokeWindow(senderId, method, args) {
+      const sender = windows.get(senderId);
+      const senderValid = !!sender && !sender.closed;
+      const list = Array.isArray(args) ? args : [];
+      switch (method) {
+        case 'open':
+          return openApp(list[0], senderId);
+        case 'list':
+          return listWindows(list[0]);
+        case 'getSelf':
+          if (!senderValid) return errorResult('window not registered', 'NOT_FOUND');
+          return {
+            windowId: sender.windowId,
+            appId: sender.appId,
+            ownerModuleId: sender.ownerModuleId,
+          };
+        case 'getInitialPayload':
+          return senderValid ? sender.lastOpenParams : undefined;
+        case 'setSessionState':
+          if (!senderValid) return errorResult('window not registered', 'NOT_FOUND');
+          sender.sessionState = list[0];
+          return undefined;
+        case 'getSessionState':
+          return senderValid
+            ? sender.sessionState
+            : errorResult('window not registered', 'NOT_FOUND');
+        case 'consumeMessages':
+          return consumeMessages(senderId);
+        case 'ackMessage':
+          return ackMessage(senderId, list[0]);
+        case 'focus':
+          if (typeof list[0] !== 'string' && typeof list[0] !== 'number') {
+            return errorResult('focus requires windowId', 'INVALID_ARGUMENT');
+          }
+          return focusWindow(list[0]);
+        case 'close':
+          if (!senderValid) return undefined;
+          if (sender.isMain) {
+            try {
+              window.close();
+            } catch (e) {}
+            return undefined;
+          }
+          closeWindow(sender.windowId);
+          return undefined;
+        case 'closeById':
+          if (typeof list[0] !== 'string' && typeof list[0] !== 'number') {
+            return errorResult('closeById requires windowId', 'INVALID_ARGUMENT');
+          }
+          return closeById(list[0]);
+        case 'minimize':
+          if (senderValid && !sender.isMain) {
+            sender.minimized = true;
+            applyWindowState(sender);
+            refreshTaskbar();
+          }
+          return undefined;
+        case 'maximize':
+          if (senderValid && !sender.isMain) {
+            if (sender.fullscreen) sender.fullscreen = false;
+            else sender.maximized = !sender.maximized;
+            applyWindowState(sender);
+          }
+          return undefined;
+        case 'unmaximize':
+          if (senderValid && !sender.isMain) {
+            sender.maximized = false;
+            applyWindowState(sender);
+          }
+          return undefined;
+        case 'isMaximized':
+          return senderValid && !sender.isMain ? !!sender.maximized : false;
+        case 'isFullscreen':
+          if (!senderValid) return false;
+          return sender.isMain ? !!document.fullscreenElement : !!sender.fullscreen;
+        case 'setFullscreen':
+          if (typeof list[0] !== 'boolean') {
+            return errorResult('setFullscreen requires boolean', 'INVALID_ARGUMENT');
+          }
+          if (senderValid && !sender.isMain) {
+            sender.fullscreen = list[0];
+            applyWindowState(sender);
+          }
+          return undefined;
+        case 'toggleFullscreen': {
+          if (!senderValid) return false;
+          if (sender.isMain) {
+            const next = !document.fullscreenElement;
+            try {
+              if (next && document.documentElement.requestFullscreen) {
+                document.documentElement.requestFullscreen().catch(() => {});
+              } else if (!next && document.exitFullscreen) {
+                document.exitFullscreen().catch(() => {});
+              }
+            } catch (e) {}
+            return next;
+          }
+          sender.fullscreen = !sender.fullscreen;
+          applyWindowState(sender);
+          return sender.fullscreen;
+        }
+        case 'isAlwaysOnTop':
+          return senderValid ? !!sender.alwaysOnTop : false;
+        case 'setAlwaysOnTop':
+          if (typeof list[0] !== 'boolean') {
+            return errorResult('setAlwaysOnTop requires boolean', 'INVALID_ARGUMENT');
+          }
+          if (senderValid) {
+            sender.alwaysOnTop = list[0];
+            applyWindowState(sender);
+          }
+          return undefined;
+        case 'reload':
+          if (!senderValid) return undefined;
+          if (sender.isMain) {
+            location.reload();
+          } else if (sender.iframe) {
+            sender.iframe.src = buildAppUrl(sender);
+          }
+          return undefined;
+        case 'navigate':
+          return navigate(list[0], senderId);
+        case 'postMessage':
+          return postMessage(list[0], senderId);
+        case 'focusOfficeFile':
+          return false;
+        default:
+          return errorResult(
+            'Unknown wb.windows method: ' + method,
+            'NO_HANDLER'
+          );
+      }
+    }
+
+    function closeById(windowId) {
+      const win =
+        typeof windowId === 'number'
+          ? (() => {
+              for (const item of windows.values()) {
+                if (item.nativeWindowId === windowId && !item.closed) return item;
+              }
+              return null;
+            })()
+          : windows.get(String(windowId)) || null;
+      if (!win || win.closed) return false;
+      if (win.appId === MAIN_ID) return false;
+      return closeWindow(win.windowId);
+    }
+
+    function isTextInput(el) {
+      if (!el || !el.tagName) return false;
+      const tag = el.tagName;
+      if (tag === 'TEXTAREA') return true;
+      if (tag === 'INPUT') {
+        const type = String(el.getAttribute('type') || 'text').toLowerCase();
+        return !['button', 'checkbox', 'radio', 'submit', 'reset', 'file', 'image', 'range', 'color'].includes(type);
+      }
+      if (el.isContentEditable) return true;
+      try {
+        return !!el.closest('[contenteditable="true"]');
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function insertIntoInput(el, text) {
+      const tag = el.tagName;
+      const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const start =
+        typeof el.selectionStart === 'number' ? el.selectionStart : String(el.value || '').length;
+      const end =
+        typeof el.selectionEnd === 'number' ? el.selectionEnd : String(el.value || '').length;
+      const value = String(el.value || '');
+      const nextValue = value.slice(0, start) + text + value.slice(end);
+      const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (descriptor && descriptor.set) descriptor.set.call(el, nextValue);
+      else el.value = nextValue;
+      const pos = start + text.length;
+      try {
+        if (typeof el.setSelectionRange === 'function') el.setSelectionRange(pos, pos);
+      } catch (e) {}
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      } catch (e) {
+        try {
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch (e2) {}
+      }
+      try {
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      } catch (e) {}
+    }
+
+    function runEditCommand(command) {
+      const map = {
+        'menu.edit.undo': 'undo',
+        'menu.edit.redo': 'redo',
+        'menu.edit.cut': 'cut',
+        'menu.edit.copy': 'copy',
+        'menu.edit.paste': 'paste',
+        'menu.edit.selectAll': 'selectAll',
+      };
+      const action = map[command];
+      if (!action) return;
+      let target = document.activeElement;
+      if (!isTextInput(target) && lastFocusedEditable && lastFocusedEditable.isConnected) {
+        target = lastFocusedEditable;
+      }
+      if (isTextInput(target) && typeof target.focus === 'function') {
+        try {
+          target.focus({ preventScroll: true });
+        } catch (e) {}
+      }
+      if (action === 'paste') {
+        let done = false;
+        try {
+          done = document.execCommand('paste', false, undefined);
+        } catch (e) {}
+        if (done) return;
+        if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+          navigator.clipboard
+            .readText()
+            .then((text) => {
+              if (!text) return;
+              if (isTextInput(target)) insertIntoInput(target, text);
+              else document.execCommand('insertText', false, text);
+            })
+            .catch(() => showToast('浏览器不允许直接读取剪贴板，请按 Ctrl+V 粘贴。'));
+        } else {
+          showToast('浏览器不支持读取剪贴板，请按 Ctrl+V 粘贴。');
+        }
+        return;
+      }
+      let ok = false;
+      try {
+        ok = document.execCommand(action, false, undefined);
+      } catch (e) {}
+      if (!ok && action === 'selectAll' && target && typeof target.select === 'function') {
+        try {
+          target.select();
+          ok = true;
+        } catch (e) {}
+      }
+      if (!ok) {
+        const hints = {
+          copy: '请先选中文本后再使用复制。',
+          cut: '请先选中可编辑文本后再使用剪切。',
+          undo: '当前输入框不支持撤销。',
+          redo: '当前输入框不支持重做。',
+          selectAll: '当前页面不支持全选。',
+        };
+        showToast(hints[action] || '当前页面不支持该编辑操作。');
+      }
+    }
+
+    function emitHostEvent(event, payload) {
+      router.route('wb:event', { event, payload });
+    }
+
+    function handleMenuCommand(senderWindowId, commandId) {
+      if (typeof commandId !== 'string' || !commandId) return undefined;
+      switch (commandId) {
+        case 'menu.openSettings':
+          openApp(
+            { appId: 'settings', params: { route: { tab: 'settings' } } },
+            senderWindowId
+          );
+          return undefined;
+        case 'menu.showAboutDialog':
+          showAboutDialog();
+          return undefined;
+        case 'menu.checkForUpdates':
+        case 'menu.downloadUpdate':
+        case 'menu.installUpdate':
+          showToast('Web 版本由服务端统一部署更新，请在 fnOS 应用中心更新 WorkBuddy。');
+          return undefined;
+        case 'menu.closeWindow':
+          if (senderWindowId === MAIN_ID) {
+            try {
+              window.close();
+            } catch (e) {}
+            showToast('请直接关闭浏览器标签页退出 WorkBuddy。');
+            return undefined;
+          }
+          if (senderWindowId) closeWindow(senderWindowId);
+          return undefined;
+        case 'menu.quitApp':
+          try {
+            window.close();
+          } catch (e) {}
+          showToast('Web 模式请直接关闭浏览器标签页退出 WorkBuddy。');
+          return undefined;
+        case 'menu.toggleDevTools':
+          showToast('Web 模式请使用浏览器开发者工具（F12）打开控制台。');
+          return undefined;
+        case 'menu.openLogsFolder':
+          showToast('日志目录位于服务器：' + resolveLogsDir());
+          return undefined;
+        case 'menu.helpFeedback':
+          emitHostEvent('menu:openHelpFeedback', undefined);
+          return undefined;
+        case 'menu.copyUserId':
+          showToast('Web 模式暂不支持复制用户 ID。');
+          return undefined;
+        case 'menu.networkCheck':
+          emitHostEvent('menu:openNetworkCheck', undefined);
+          return undefined;
+        case 'menu.selfCheck':
+          emitHostEvent('menu:openSelfCheck', undefined);
+          return undefined;
+        case 'menu.resourceMonitor':
+          emitHostEvent('menu:openResourceMonitor', undefined);
+          return undefined;
+        case 'menu.edit.undo':
+        case 'menu.edit.redo':
+        case 'menu.edit.cut':
+        case 'menu.edit.copy':
+        case 'menu.edit.paste':
+        case 'menu.edit.selectAll':
+          runEditCommand(commandId);
+          return undefined;
+        case 'menu.devEnv.addCustom':
+          showToast('Web 模式环境由服务端启动配置决定，不支持添加自定义环境。');
+          return undefined;
+        case 'menu.ioaIm.toggle':
+          showToast('Web 模式不支持该菜单项。');
+          return undefined;
+        default:
+          if (commandId.indexOf('menu.devEnv.') === 0) {
+            showToast('Web 模式环境由服务端启动配置决定，不支持切换。');
+            return undefined;
+          }
+          if (commandId.indexOf('menu.perf.') === 0) {
+            showToast('Web 模式不支持性能录制功能。');
+            return undefined;
+          }
+          return undefined;
+      }
+    }
+
+    try {
+      document.addEventListener(
+        'focusin',
+        (event) => {
+          if (isTextInput(event.target)) lastFocusedEditable = event.target;
+        },
+        true
+      );
+    } catch (e) {}
+
+    // 点击主页面空白/内容区域时，主窗口获得焦点，浮层窗口最小化到任务栏。
+    if (!IS_WEB_CHILD_WINDOW) {
+      try {
+        document.addEventListener(
+          'pointerdown',
+          (event) => {
+            if (event.__wbWindowLayerEvent) return;
+            let hasChild = false;
+            for (const win of windows.values()) {
+              if (!win.isMain && !win.closed) {
+                hasChild = true;
+                break;
+              }
+            }
+            if (hasChild) focusWindow(MAIN_ID);
+          },
+          true
+        );
+      } catch (e) {}
+    }
+
+    try {
+      window.addEventListener('resize', () => {
+        for (const win of windows.values()) {
+          if (win.isMain || win.closed || !win.el || !win.rect) continue;
+          const vw = Math.max(320, window.innerWidth || 1280);
+          const vh = Math.max(240, window.innerHeight || 800);
+          win.rect.left = Math.max(0, Math.min(win.rect.left, Math.max(0, vw - 80)));
+          win.rect.top = Math.max(0, Math.min(win.rect.top, Math.max(0, vh - 60)));
+          if (!win.maximized && !win.fullscreen) applyWindowState(win);
+        }
+      });
+    } catch (e) {}
+
+    // RPC endpoint for child iframes (same-origin postMessage, verified by source).
+    window.addEventListener('message', (event) => {
+      const data = event.data;
+      if (!data || typeof data !== 'object' || data.__wbWindowsRpc !== true) return;
+      let senderWindow = null;
+      for (const win of windows.values()) {
+        if (win.isMain || win.closed) continue;
+        if (win.iframe && win.iframe.contentWindow === event.source) {
+          senderWindow = win;
+          break;
+        }
+      }
+      if (!senderWindow || data.windowId !== senderWindow.windowId) return;
+      senderWindow.loaded = true;
+      senderWindow.lastActiveAt = Date.now();
+      const args = Array.isArray(data.args) ? data.args : [];
+      let resultPromise;
+      if (data.method === 'executeMenuCommand') {
+        resultPromise = Promise.resolve(handleMenuCommand(senderWindow.windowId, args[0]));
+      } else if (data.method === 'wb.windows') {
+        const method = args[0];
+        const callArgs = Array.isArray(args[1]) ? args[1] : [];
+        resultPromise = Promise.resolve(invokeWindow(senderWindow.windowId, method, callArgs));
+      } else {
+        resultPromise = Promise.reject(new Error('Unknown window RPC method'));
+      }
+      resultPromise.then(
+        (result) => {
+          try {
+            event.source.postMessage(
+              { __wbWindowsRpcResult: true, id: data.id, ok: true, result },
+              WEB_TARGET_ORIGIN
+            );
+          } catch (e) {}
+        },
+        (err) => {
+          try {
+            event.source.postMessage(
+              {
+                __wbWindowsRpcResult: true,
+                id: data.id,
+                ok: false,
+                error: err && err.message ? err.message : String(err),
+              },
+              WEB_TARGET_ORIGIN
+            );
+          } catch (e) {}
+        }
+      );
+    });
+
+    return {
+      MAIN_ID,
+      openApp,
+      listWindows,
+      focusWindow,
+      closeWindow,
+      closeById,
+      consumeMessages,
+      ackMessage,
+      enqueueDelivery,
+      broadcastWindowEvent,
+      invokeWindow,
+      invokeFromMain(method, args) {
+        return invokeWindow(MAIN_ID, method, args);
+      },
+      handleMenuCommand,
+      showToast,
+      showAboutDialog,
+      getWindow: (id) => windows.get(id) || null,
+    };
+  }
+
+  function createLocalHostInvoker({ router, windowManager, parentWindowClient }) {
+    return (channel, context, args) => {
+      if (typeof channel !== 'string') return undefined;
+      const callArgs = Array.isArray(args) ? args : [];
+      if (IS_WEB_CHILD_WINDOW) {
+        if (channel.indexOf('wb:windows:') === 0) {
+          const method = channel.slice('wb:windows:'.length);
+          return {
+            handled: true,
+            result: parentWindowClient.invokeWindow(method, callArgs),
+          };
+        }
+        if (channel === 'wb:$bridge:subscribeEvent') {
+          const eventName = extractBridgeEventName(callArgs);
+          if (eventName === 'wb:windows:message') {
+            return {
+              handled: true,
+              result: parentWindowClient
+                .request('wb.windows', ['consumeMessages', []])
+                .then((queue) => (Array.isArray(queue) ? queue : [])),
+            };
+          }
+          return { handled: true, result: undefined };
+        }
+        if (channel === 'wb:$bridge:unsubscribeEvent') {
+          return { handled: true, result: undefined };
+        }
+        if (channel === 'executeMenuCommand') {
+          return {
+            handled: true,
+            result: parentWindowClient.request('executeMenuCommand', [callArgs[0]]),
+          };
+        }
+        return undefined;
+      }
+
+      if (channel.indexOf('wb:windows:') === 0) {
+        const method = channel.slice('wb:windows:'.length);
+        return {
+          handled: true,
+          result: windowManager.invokeFromMain(method, callArgs),
+        };
+      }
+      if (channel === 'wb:$bridge:subscribeEvent') {
+        const eventName = extractBridgeEventName(callArgs);
+        if (eventName === 'wb:windows:message') {
+          return { handled: true, result: windowManager.consumeMessages('main') };
+        }
+        return { handled: true, result: undefined };
+      }
+      if (channel === 'wb:$bridge:unsubscribeEvent') {
+        return { handled: true, result: undefined };
+      }
+      if (channel === 'executeMenuCommand') {
+        return {
+          handled: true,
+          result: windowManager.handleMenuCommand('main', callArgs[0]),
+        };
+      }
+      return undefined;
+    };
+  }
+
+  function runMenuCommand(commandId) {
+    if (IS_WEB_CHILD_WINDOW && parentWindowClient) {
+      return parentWindowClient.request('executeMenuCommand', [commandId]);
+    }
+    try {
+      return Promise.resolve(windowManager.handleMenuCommand('main', commandId));
+    } catch (err) {
+      return Promise.reject(err);
     }
   }
 
@@ -677,6 +1929,47 @@
         if (data.json !== undefined) frame.json = data.json;
         else if (data.text !== undefined) frame.text = data.text;
         else if (data.binaryBase64 !== undefined) frame.binaryBase64 = data.binaryBase64;
+        // 顶栏菜单通过守护进程传输通道发送 executeMenuCommand，Web 模式下本地处理。
+        const json = frame.json;
+        if (
+          json &&
+          typeof json === 'object' &&
+          json.type === 'request' &&
+          json.channel === 'executeMenuCommand'
+        ) {
+          const id = json.id;
+          const callArgs = Array.isArray(json.args) ? json.args : [];
+          runMenuCommand(callArgs[0]).then(
+            (result) => {
+              if (this.closed) return;
+              try {
+                this.port.postMessage({
+                  kind: 'message',
+                  json: { id, type: 'response', channel: 'executeMenuCommand', result: result === undefined ? null : result },
+                });
+              } catch (e) {
+                this.shutdown('port closed');
+              }
+            },
+            (err) => {
+              if (this.closed) return;
+              try {
+                this.port.postMessage({
+                  kind: 'message',
+                  json: {
+                    id,
+                    type: 'error',
+                    channel: 'executeMenuCommand',
+                    error: { code: -32000, message: err && err.message ? err.message : String(err) },
+                  },
+                });
+              } catch (e) {
+                this.shutdown('port closed');
+              }
+            },
+          );
+          return;
+        }
         try {
           if (this.socket.readyState === 1) this.socket.send(JSON.stringify(frame));
         } catch (e) {
@@ -1101,7 +2394,16 @@
   const ipcBus = new TopicBus();
 
   const router = new DaemonEventRouter(wbBus, hostBus, ipcBus, showLoginBanner);
-  const hostBridge = new HostBridge(socketUrlFor, router);
+  const windowManager = createWebWindowManager({ router });
+  const parentWindowClient = IS_WEB_CHILD_WINDOW
+    ? createParentWindowClient({ router, selfWindowId: WEB_CHILD_WINDOW_ID })
+    : null;
+  const localHostInvoker = createLocalHostInvoker({
+    router,
+    windowManager,
+    parentWindowClient,
+  });
+  const hostBridge = new HostBridge(socketUrlFor, router, localHostInvoker);
   const windowControls = createWindowControls();
 
   const ipcHandlers = createIpcHandlers({ windowControls, clipboard, machineId: getMachineId });
@@ -1137,13 +2439,53 @@
     resize: async () => {},
     detach: async () => {},
   };
-  window.__workbuddyResourceMonitor = { on: () => () => {} };
+  // Web 模式没有桌面主进程的进程级采样，这里用浏览器可见的 JS 堆内存构造同形快照，
+  // 供「帮助 → 资源占用」弹窗正常展示。
+  window.__workbuddyResourceMonitor = {
+    sample: () => {
+      let rssBytes = 0;
+      try {
+        const mem = performance && performance.memory;
+        rssBytes = mem && Number.isFinite(mem.usedJSHeapSize) ? mem.usedJSHeapSize : 0;
+      } catch (e) {}
+      return Promise.resolve({
+        totalRssBytes: rssBytes,
+        totalCpuPercent: 0,
+        cpuPartial: true,
+        machine: { totalMemoryBytes: null, usedMemoryBytes: null },
+        modules: [],
+      });
+    },
+    subscribe: (listener) => {
+      let timer = null;
+      try {
+        timer = setInterval(() => {
+          try {
+            const mem = performance && performance.memory;
+            if (mem && typeof listener === 'function') {
+              listener({
+                totalRssBytes: Number.isFinite(mem.usedJSHeapSize) ? mem.usedJSHeapSize : 0,
+                totalCpuPercent: 0,
+                cpuPartial: true,
+                machine: { totalMemoryBytes: null, usedMemoryBytes: null },
+                modules: [],
+              });
+            }
+          } catch (e) {}
+        }, 2000);
+      } catch (e) {}
+      return () => {
+        if (timer) clearInterval(timer);
+      };
+    },
+  };
   window.__wbWebAdapter = true;
 
   window.__wbInvoke = (...callArgs) =>
     hostBridge.invoke(...callArgs).catch((err) => {
       throw err instanceof Error ? err : new Error(String(err));
     });
+  window.__wbHostMenuCommand = (commandId) => runMenuCommand(commandId);
   window.__wbOn = (channel, listener) => wbBus.subscribe(channel, listener);
   window.__wbOff = (channel, listener) => {
     wbBus.unsubscribe(channel, listener);
