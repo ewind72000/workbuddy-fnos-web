@@ -544,8 +544,10 @@ class DaemonLink {
       WORKBUDDY_MENU_LOCALE: process.env.WB_LOCALE || 'zh-CN',
       WORKBUDDY_IS_PACKAGED: '1',
       WORKBUDDY_FS_PROTECTION_ROLE: 'daemon',
-      // Web 模式没有 Electron 主进程托管的 sandbox-center；让 daemon 拉起的 CLI
-      // 在首次需要时按进程 pid 自启 sandbox-center，避免 Bash 工具 fail-closed。
+      // Web 模式没有 Electron 主进程托管的 sandbox-center；让 daemon 启动链
+      // 复用 server.js 自带的 assembleSandboxCenterHost（认证态取 uid），
+      // 并把 spawn-if-missing 透传给 CLI 作为兜底。
+      WORKBUDDY_WEB_SHARED_CENTER: '1',
       CODEBUDDY_SANDBOX_CENTER_START_MODE:
         process.env.CODEBUDDY_SANDBOX_CENTER_START_MODE || 'spawn-if-missing',
       TMPDIR: WB_TMP_DIR,

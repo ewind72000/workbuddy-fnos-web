@@ -52,6 +52,7 @@ grep -Fq -- '--user-agent=${browser_ua}' "$ROOT/fpk/base/cmd/main" || fail "brow
 grep -Fq 'WorkBuddy/5.11.8' "$ROOT/fpk/base/cmd/main" || fail "browser UA 缺少 WorkBuddy 标识"
 grep -Fq 'TMPDIR: WB_TMP_DIR' "$ADAPTER/server.mjs" || fail "daemon TMPDIR 隔离缺失"
 grep -Fq "CODEBUDDY_SANDBOX_CENTER_START_MODE" "$ADAPTER/server.mjs" || fail "daemon 未注入 sandbox-center 启动模式"
+grep -Fq "WORKBUDDY_WEB_SHARED_CENTER: '1'" "$ADAPTER/server.mjs" || fail "daemon 未注入共享沙箱中心开关"
 grep -Fq "'spawn-if-missing'" "$ADAPTER/server.mjs" || fail "sandbox-center 启动模式默认值缺失"
 grep -Fq "staticIfNoneMatch" "$ADAPTER/server.mjs" || fail "server 缺少 ETag/If-None-Match 304 支持"
 grep -Fq "serveStaticAsset" "$ADAPTER/server.mjs" || fail "server 缺少静态资源 gzip/ETag 公共处理"
@@ -69,7 +70,7 @@ if python3 "$PATCHER" "$TMP/bad.js" >/dev/null 2>&1; then fail "缺少锚点应�
 echo 'const s=Math.min(1e5,e); const s=Math.min(1e5,e);' > "$TMP/dup.js"
 if python3 "$PATCHER" "$TMP/dup.js" >/dev/null 2>&1; then fail "重复锚点应失败"; fi
 
-# patch_runtime_sandbox_center.py：daemon 级 sandbox-center 装配 + START_MODE 透传 + 幂等 + 错误路径
+# patch_runtime_sandbox_center.py：daemon 内置沙箱中心装配 + START_MODE 透传 + 旧注入清理 + 幂等 + 错误路径
 SPATCH="$ROOT/scripts/patch_runtime_sandbox_center.py"
 mkdir -p "$TMP/sandbox-main"
 cat > "$TMP/sandbox-main/sidecar-manager.js" <<'EOF'
@@ -83,13 +84,32 @@ cat > "$TMP/sandbox-main/daemon-app-server-main.js" <<'EOF'
 function boot(){let I=he.t(Te,{database:F,getColorScheme:()=>C.window.getColorScheme()});initLocalModelRegistry();}
 async function stop(){D.disposeMigrationRuntimeHandlers?.(),D.hostPowerEvents?.dispose(),D.productRouteSubscription?.dispose(),D.editorSdkSandboxPolicySubscription?.dispose(),await D.pacRpc?.close()}
 EOF
+cat > "$TMP/sandbox-main/daemon-bootstrap.js" <<'EOF'
+function boot(){let Z=await y.t({celljs:e,resolveHarnessRuntimeAssetPath:createHarnessRuntimeAssetResolver(i.resourcesPath),serverFetch:q});}
+EOF
 python3 "$SPATCH" "$TMP/sandbox-main" >/dev/null || fail "sandbox-center 补丁失败"
 grep -q 'SANDBOX_CENTER_IPC_ADDRESS`,`SANDBOX_CENTER_UID`,`CODEBUDDY_SANDBOX_CENTER_START_MODE`' "$TMP/sandbox-main/sidecar-manager.js" || fail "sidecar-manager sandbox 环境透传未生效"
 grep -q 'SANDBOX_CENTER_IPC_ADDRESS`,`SANDBOX_CENTER_UID`,`CODEBUDDY_SANDBOX_CENTER_START_MODE`,`OTEL_LOG_RAW_API_BODIES`' "$TMP/sandbox-main/server.js" || fail "server sandbox 环境透传未生效"
-grep -Fq 'D.sandboxCenter={service:c' "$TMP/sandbox-main/daemon-app-server-main.js" || fail "daemon 级 sandbox-center 装配未注入"
-grep -Fq 'I.authService?.onStateChanged?.(()=>sync())' "$TMP/sandbox-main/daemon-app-server-main.js" || fail "daemon 未订阅登录态变化"
-grep -Fq 'D.sandboxCenter?.dispose?.()' "$TMP/sandbox-main/daemon-app-server-main.js" || fail "daemon 关闭时未清理 sandbox-center"
+grep -Fq 'assembleSandboxCenter:process.env.WORKBUDDY_WEB_SHARED_CENTER===`1`' "$TMP/sandbox-main/daemon-bootstrap.js" || fail "daemon 未启用内置 sandbox-center 装配"
 python3 "$SPATCH" "$TMP/sandbox-main" >/dev/null || fail "sandbox-center 补丁幂等重跑失败"
+mkdir -p "$TMP/sandbox-old"
+cp "$TMP/sandbox-main/sidecar-manager.js" "$TMP/sandbox-old/sidecar-manager.js"
+cp "$TMP/sandbox-main/server.js" "$TMP/sandbox-old/server.js"
+cp "$TMP/sandbox-main/daemon-bootstrap.js" "$TMP/sandbox-old/daemon-bootstrap.js"
+python3 - "$SPATCH" "$TMP/sandbox-old/daemon-app-server-main.js" <<'PYB'
+import sys
+ns = {"__name__": "patchsrc"}
+exec(open(sys.argv[1], encoding="utf-8").read(), ns)
+open(sys.argv[2], "w", encoding="utf-8").write(
+    ns["DAEMON_ANCHOR"] + ns["DAEMON_INJECT"] + "\n"
+    + "async function stop(){" + ns["DAEMON_DISPOSE_NEW"] + "D.productRouteSubscription?.dispose()}\n"
+)
+PYB
+python3 "$SPATCH" "$TMP/sandbox-old" >/dev/null || fail "旧沙箱中心注入清理失败"
+if grep -q 'wb-web sandbox-center' "$TMP/sandbox-old/daemon-app-server-main.js"; then fail "旧 daemon 注入未清理"; fi
+if grep -q 'await Promise.resolve(D.sandboxCenter?.dispose?.())' "$TMP/sandbox-old/daemon-app-server-main.js"; then fail "旧 dispose 未还原"; fi
+if ! grep -Fq 'D.hostPowerEvents?.dispose(),D.productRouteSubscription?.dispose(),' "$TMP/sandbox-old/daemon-app-server-main.js"; then fail "清理旧注入后原语句被破坏"; fi
+python3 "$SPATCH" "$TMP/sandbox-old" >/dev/null || fail "清理旧注入幂等重跑失败"
 mkdir -p "$TMP/sandbox-bad"
 echo 'no anchor' > "$TMP/sandbox-bad/sidecar-manager.js"
 echo 'no anchor' > "$TMP/sandbox-bad/server.js"

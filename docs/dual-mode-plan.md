@@ -590,6 +590,8 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 
 ## 30. Web 模式 sandbox-center 改为 daemon 级共享（与桌面同构，2026-12-28）
 
+> 注：本节注入方案部署后未能拉起 center，已由 §31 改为启用 server.js 内置装配并清理旧注入。
+
 - **目标**：Web 模式不再依赖每个 CLI 进程各自拉起 center，而是由 daemon 启动链复用桌面同款 `host-power-events.js` 的 `createSandboxCenterProcessService` 启动单例 center；把 `SANDBOX_CENTER_IPC_ADDRESS`、`SANDBOX_CENTER_UID` 注入 daemon 环境并透传给 CLI，登录态变化时重启/停止，daemon 退出时清理；`CODEBUDDY_SANDBOX_CENTER_START_MODE` 透传保留为兜底。
 - **实现**（扩展 `scripts/patch_runtime_sandbox_center.py`）：
   1. 在 `runtime/main/daemon-app-server-main.js` 的 CellJS 容器创建后（`let I=he.t(Te,{database:F,getColorScheme:()=>C.window.getColorScheme()});`）注入装配：`createSandboxCenterProcessService({getCurrentUid:()=>I.authService?.getAccount?.()?.uid, resolveAppHome:f.c, resolveConfigDir:f.c, logger})`（`f.c` 即 `getWorkbuddyConfigDir`，与桌面 `main-bootstrap.js` 的 `startSandboxCenterStep` 一致）；订阅 `I.authService.onStateChanged` 与 `I.productManager.onDidChange` 重新 `syncNow()`；`sync` 时按当前 uid 写入/清除 `process.env.SANDBOX_CENTER_UID`，service 内部的 `ensureSandboxCenterEpochAddress` 会把 `SANDBOX_CENTER_IPC_ADDRESS` 写入 daemon 环境，daemon 后续拉起的 CLI、本地 harness、sandbox-cli 均沿用同一地址。
@@ -598,3 +600,14 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
   4. `scripts/p1-hotfix-deploy.sh` 备份并回收 `runtime/main/daemon-app-server-main.js` 属主；`tests/adapter/selftest_adapter_p1.sh` 增加装配/订阅/清理断言与缺锚点失败路径。
 - **效果**：Web daemon 启动后（已登录）常驻一个 sandbox-center（`cli/vendor/sandbox/5.11.8/sandbox-center`，socket 为 `daemon pid` 的 epoch 地址）；登录/登出/切换账号时 `onStateChanged` 触发 sync 重启或停止；未登录时不启动，登录后自动拉起；daemon 退出时停 center 并清理 socket/epoch 标记。与桌面相比未传 `approvalServerFactory`（Web 无审批 UI）与 Windows `assignToAppLifetimeJob`；`resolveManagedDetectionEnabled` 未传，走 `settings.json` 的 `sensitiveProtection.enabled` 默认值。
 - **验证**：补丁在运行时副本上通过且幂等、`node --check` 通过；隔离测试 `createSandboxCenterProcessService`（uid=当前用户字符串、临时 appHome/configDir）成功拉起 sandbox-center 并生成 socket，`dispose()` 后 socket 清理；`bash tests/adapter/selftest_adapter_p1.sh` 通过。线上生效需 root 执行 `bash scripts/p1-hotfix-deploy.sh` 重启应用后，在交互会话里跑一条 Bash 命令确认。
+
+## 31. daemon 级共享 sandbox-center 改走 server.js 内置装配（2026-12-28）
+
+- **现象与排查**：§30 部署 `37a0e10` 后（用户已执行 `p1-hotfix-deploy.sh`），`_wb/health` 正常、补丁标记齐全，但无 `sandbox-center` 进程与 socket，`adapter.log` 无 `SandboxCenter` 记录。源码中 `runtime/main/server.js` 本身已有 `assembleSandboxCenterHost()`，`bootstrapWorkbuddyAppServer` 仅在 `assembleSandboxCenter === true` 时调用它；而 daemon 调用链 `daemon-app-server-main.js → daemon-bootstrap.js（bootstrapDaemon 包装）→ server.js` 的包装层没有接收或透传该选项，所以 daemon 模式一直未启用该内置装配。
+- **修复**：
+  1. `scripts/patch_runtime_sandbox_center.py` 改为：在 `runtime/main/daemon-bootstrap.js` 的 `Z=await y.t({celljs:e,resolveHarnessRuntimeAssetPath:...})` 参数中增加 `assembleSandboxCenter`（值为 `process.env.WORKBUDDY_WEB_SHARED_CENTER` 与字符串 `1` 的严格比较结果）；保留 `sidecar-manager.js` / `server.js` 的环境白名单透传；清理 §30 写进 `daemon-app-server-main.js` 的 IIFE 与 dispose 改动，避免重复装配。补丁对运行时副本幂等。
+  2. `fpk/patched/app/adapter/server.mjs` 的 daemon `childEnv` 增加 `WORKBUDDY_WEB_SHARED_CENTER: '1'`。
+  3. `scripts/p1-hotfix-deploy.sh` 增加备份并回收 `runtime/main/daemon-bootstrap.js` 属主。
+- **效果**：Web daemon 启动链经 `bootstrapDaemon` 传入 `assembleSandboxCenter:true` 后，`server.js` 内置的 `assembleSandboxCenterHost` 用 `authenticationManager.currentSessionSubject` 里的 `account.uid` 启动单例 center，并订阅该 subject 的后续变化；`ensureSandboxCenterEpochAddress` 把 `SANDBOX_CENTER_IPC_ADDRESS` 写入 daemon 环境，CLI 子进程沿用同一 socket。旧的自写 uid 订阅装配被移除。
+- **验证**：运行时副本补丁首次清理旧注入并打上 bootstrap 锚点、二次幂等；四个被改 JS `node --check` 通过；`bash tests/adapter/selftest_adapter_p1.sh` 通过（新增内置装配断言与旧注入清理断言）。线上生效待 root 重新执行部署并在交互会话验证 Bash。
+- **已知边界**：内置装配未订阅 `productManager` 配置变更（`settings.json` 自身变化仍由 service 的文件 watcher 触发 sync）；Web 模式未传 `approvalServerFactory`。
