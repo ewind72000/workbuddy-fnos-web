@@ -1260,6 +1260,34 @@ const httpServer = http.createServer(async (req, res) => {
     res.end('unauthorized — open WorkBuddy from the fnOS desktop entry');
     return;
   }
+  // 前端诊断上报：浏览器端捕获的 toast/异常原文写入 adapter.log，便于排查
+  // 只在用户设备上出现的渲染层错误（如 “t.list is not a function”）。
+  if (url.pathname === '/_wb/diag') {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { Allow: 'POST' });
+      res.end('method not allowed');
+      return;
+    }
+    if (!isOriginAllowed(req)) {
+      res.writeHead(403);
+      res.end('cross-origin request rejected');
+      return;
+    }
+    try {
+      const raw = await readLimitedBody(req, 32 * 1024);
+      let parsed;
+      try { parsed = JSON.parse(raw.toString('utf8')); }
+      catch { parsed = { kind: 'unparsed', raw: raw.toString('utf8').slice(0, 4000) }; }
+      writeLog('frontend-diag', JSON.stringify(parsed).slice(0, 12000));
+      res.writeHead(204);
+      res.end();
+    } catch (err) {
+      const tooLarge = err && err.code === 'ETOLARGE';
+      res.writeHead(tooLarge ? 413 : 400);
+      res.end(tooLarge ? 'too large' : 'bad request');
+    }
+    return;
+  }
   if (url.pathname === '/_wb/mcp-callback') {
     if (req.method === 'GET') {
       const headers = { 'Content-Security-Policy': MANUAL_PAGE_CSP };
@@ -1365,6 +1393,7 @@ const httpServer = http.createServer(async (req, res) => {
       res.writeHead(200, {
         'Content-Type': MIME_TYPES[path.extname(realFile).toLowerCase()] || 'application/octet-stream',
         'Content-Length': fileStat.size,
+        'Cache-Control': 'no-cache',
       });
       fs.createReadStream(realFile).pipe(res);
       return;

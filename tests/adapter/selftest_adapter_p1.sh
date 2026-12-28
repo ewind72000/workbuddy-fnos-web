@@ -30,6 +30,8 @@ done
 grep -q "installCoverUrlBridge" "$ADAPTER/shim.js" || fail "shim 缺少 installCoverUrlBridge"
 grep -q "tokenPrefix}/_wb/ext/" "$ADAPTER/server.mjs" || fail "扩展资源 URL 未带 token 路径"
 grep -q "wb-cover://cover/?u=" "$ADAPTER/shim.js" || fail "shim 缺少 wb-cover 还原"
+grep -Fq "url.pathname === '/_wb/diag'" "$ADAPTER/server.mjs" || fail "server 缺少前端诊断上报路由"
+grep -q "window.__wbDiag = report" "$ADAPTER/shim.js" || fail "shim 缺少前端诊断上报钩子"
 grep -Fq -- '--user-agent=${browser_ua}' "$ROOT/fpk/base/cmd/main" || fail "browser UA 启动参数缺失"
 grep -Fq 'WorkBuddy/5.11.8' "$ROOT/fpk/base/cmd/main" || fail "browser UA 缺少 WorkBuddy 标识"
 grep -Fq 'TMPDIR: WB_TMP_DIR' "$ADAPTER/server.mjs" || fail "daemon TMPDIR 隔离缺失"
@@ -61,6 +63,9 @@ EOF
 cat > "$TMP/assets/auth-test.js" <<'EOF'
 (0,g.useEffect)(()=>{let e=c.current;if(!e||!u||!s)return;let t=document.createElement(`webview`);return t.setAttribute(`src`,s),t.className=`lexiang-auth-webview`,e.appendChild(t),()=>{t.parentNode===e&&e.removeChild(t)}},[u,s])
 EOF
+cat > "$TMP/assets/toast-manage-test.js" <<'EOF'
+export{toast as r};toast.error=(e,t={})=>toast({...t,message:e,type:`error`})
+EOF
 cat > "$TMP/assets/src-test.js" <<'EOF'
 St=(0,Q.useCallback)((e,n)=>{if(ut.current.has(e)){mt(r=>{let i=r[e]??3,a=nextVisibleCount(i,n,3);return i===a?r:{...r,[e]:a}});return}gt(r=>{
 for(let n of e)ut.current.has(n)||r[n]===void 0||(delete r[n],persistGroupVisibleCount(n,5),i=!0)
@@ -71,6 +76,7 @@ grep -q '__wbPatchUseInRouterContext' "$TMP/assets/renderer-test.js" || fail "re
 grep -q 'fallback grant is (invalid|stale)' "$TMP/assets/renderer-test.js" || fail "renderer 补丁缺少 fallback grant 缓存清理"
 grep -q '!window.__wbWebAdapter&&l(M(t))' "$TMP/assets/lexiang-test.js" || fail "lexiang iframe 守卫未生效"
 grep -Fq 'createElement(window.__wbWebAdapter?`iframe`:`webview`)' "$TMP/assets/auth-test.js" || fail "乐享授权页 iframe 补丁未生效"
+grep -q 'window.__wbDiag&&window.__wbDiag(`toast.error`' "$TMP/assets/toast-manage-test.js" || fail "toast 诊断补丁未生效"
 grep -Fq 'if(!fn&&ut.current.has(e)){mt(r=>{let i=r[e]??3' "$TMP/assets/src-test.js" || fail "定时任务分组 show-more 补丁未生效"
 grep -Fq 'for(let n of e)(!fn&&ut.current.has(n))||r[n]===void 0||(' "$TMP/assets/src-test.js" || fail "定时任务分组 collapse 补丁未生效"
 python3 "$RPATCH" "$TMP/assets" >/dev/null || fail "renderer 补丁幂等重跑失败"

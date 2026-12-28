@@ -209,17 +209,119 @@
   // ---------------------------------------------------------------------------
   // 4. Diagnostics, clipboard fallbacks, window.open recorder, downloads
   // ---------------------------------------------------------------------------
-  function createDebugRecorder() {
+  function createDiagReporter() {
+    const clicks = [];
+    const MAX_CLICKS = 12;
+    let sent = 0;
+
+    function label(el) {
+      try {
+        if (!el || !el.tagName) return '';
+        const tag = String(el.tagName).toLowerCase();
+        const cls = typeof el.className === 'string' ? el.className.slice(0, 100) : '';
+        const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const aria = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || '');
+        return tag + (cls ? '.' + cls.replace(/\s+/g, '.') : '') + (aria ? ' [' + aria + ']' : '') + (text ? ' "' + text + '"' : '');
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function wire(detail) {
+      const out = {};
+      for (const k of Object.keys(detail || {})) {
+        const v = detail[k];
+        if (typeof v === 'string') out[k] = v.length > 6000 ? v.slice(0, 6000) + '…' : v;
+        else if (v === null || typeof v === 'number' || typeof v === 'boolean') out[k] = v;
+        else { try { out[k] = JSON.stringify(v).slice(0, 2000); } catch (e) { out[k] = String(v).slice(0, 500); } }
+      }
+      return out;
+    }
+
+    function report(kind, detail) {
+      try {
+        if (sent > 200) return;
+        sent += 1;
+        const payload = {
+          kind: String(kind || ''),
+          at: new Date().toISOString(),
+          href: String(location.href || ''),
+          viewport: window.innerWidth + 'x' + window.innerHeight,
+          ua: String(navigator.userAgent || ''),
+          ...wire(detail),
+          clicks: clicks.slice(-MAX_CLICKS),
+        };
+        const body = JSON.stringify(payload);
+        const diagUrl = (() => {
+          try {
+            const first = (location.pathname || '').split('/').filter(Boolean)[0] || '';
+            if (/^[A-Za-z0-9_-]{16,}$/.test(first)) return '/' + first + '/_wb/diag';
+          } catch (e) {}
+          return '/_wb/diag';
+        })();
+        if (typeof navigator.sendBeacon === 'function') {
+          const blob = new Blob([body], { type: 'application/json' });
+          if (navigator.sendBeacon(diagUrl, blob)) return;
+        }
+        fetch(diagUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => {});
+      } catch (e) {}
+    }
+
+    window.addEventListener('click', (event) => {
+      try {
+        const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+        const target = path[0] || event.target;
+        clicks.push({ t: Date.now(), label: label(target), x: event.clientX, y: event.clientY });
+        if (clicks.length > MAX_CLICKS) clicks.shift();
+      } catch (e) {}
+    }, true);
+
+    window.__wbDiag = report;
+    return report;
+  }
+
+  function installConsoleDiag(reportDiag) {
+    const original = console.error;
+    if (typeof original !== 'function') return;
+    console.error = function (...args) {
+      try {
+        const text = args.map((a) => (a && a.stack) ? a.stack : (typeof a === 'string' ? a : String(a))).join(' ');
+        if (/is not a function|Cannot read propert|TypeError/.test(text)) {
+          const withStack = args.find((a) => a && a.stack);
+          reportDiag('console.error', { message: text.slice(0, 4000), stack: withStack && withStack.stack ? String(withStack.stack) : '' });
+        }
+      } catch (e) {}
+      return original.apply(this, args);
+    };
+  }
+
+  function createDebugRecorder(reportDiag) {
     const debug = { openUrls: [], errors: [], clipboard: [] };
     window.__wbDebug = debug;
     window.addEventListener('error', (event) => {
       debug.errors.push(String(event.message || event.error || 'error'));
+      if (reportDiag) {
+        reportDiag('window.error', {
+          message: String(event.message || ''),
+          stack: event.error && event.error.stack ? String(event.error.stack) : '',
+          source: String(event.filename || ''),
+          line: event.lineno || 0,
+          col: event.colno || 0,
+        });
+      }
     });
     window.addEventListener('unhandledrejection', (event) => {
+      const reason = event.reason;
       debug.errors.push(
         'unhandledrejection: ' +
-          String(event.reason && (event.reason.stack || event.reason.message) || event.reason)
+          String(reason && (reason.stack || reason.message) || reason)
       );
+      if (reportDiag) {
+        reportDiag('unhandledrejection', {
+          message: String(reason && (reason.message || reason) || ''),
+          stack: reason && reason.stack ? String(reason.stack) : '',
+        });
+      }
     });
     return debug;
   }
@@ -988,7 +1090,9 @@
   installCoverUrlBridge();
   installRandomUuidFallback();
 
-  const debug = createDebugRecorder();
+  const reportDiag = createDiagReporter();
+  installConsoleDiag(reportDiag);
+  const debug = createDebugRecorder(reportDiag);
   installOpenRecorder(debug);
   const clipboard = createClipboardBridge(debug);
 

@@ -30,6 +30,7 @@ cp -a "$RENDERER_DIR"/lexiang-*.js "$BACKUP/" 2>/dev/null || true
 cp -a "$RENDERER_DIR"/src-*.js "$BACKUP/" 2>/dev/null || true
 cp -a "$RENDERER_DIR"/dist-*.js "$BACKUP/" 2>/dev/null || true
 cp -a "$RENDERER_DIR"/auth-*.js "$BACKUP/" 2>/dev/null || true
+cp -a "$RENDERER_DIR"/toast-manage-*.js "$BACKUP/" 2>/dev/null || true
 echo "备份完成: $BACKUP"
 
 install -m 0664 -o workbuddy -g workbuddy "$REPO/fpk/patched/app/adapter/server.mjs" "$ADAPTER_DIR/server.mjs"
@@ -49,6 +50,7 @@ sleep 2
 for i in $(seq 1 30); do
   if curl -fsS --max-time 2 http://127.0.0.1:28471/_wb/health 2>/dev/null | grep -q '"ok":true'; then
     echo "health OK"
+    echo "前端诊断：复现后在日志中查看 grep frontend-diag /vol2/@appdata/workbuddy/logs/adapter.log"
     exit 0
   fi
   sleep 1

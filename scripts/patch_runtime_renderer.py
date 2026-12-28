@@ -8,6 +8,8 @@
 5) 普通浏览器里 lexiang 授权页（AuthGuide）创建 Electron <webview> 导致
    点击「立即前往授权」后主区域空白的问题：Web 适配层（window.__wbWebAdapter）
    下改用 iframe，Electron 桌面模式仍保持 <webview>。
+6) 诊断补丁（临时）：toast.error 调用时向 /_wb/diag 上报 message 与调用栈，
+    用于定位只在用户设备上出现的渲染层报错（如 t.list is not a function）。
 
 WorkBuddy 资料库应用（library remote）会在后台预载已连接连接器对应的扩展，
 其中一个按钮是被渲染为隐藏 <wb-extension> 的 ima。该隐藏挂载点位于
@@ -89,6 +91,13 @@ FLAT_COLLAPSE_PATCH = (
 )
 FLAT_MARK_SHOW = "if(!fn&&ut.current.has(e)){mt(r=>{let i=r[e]??3"
 FLAT_MARK_COLLAPSE = "for(let n of e)(!fn&&ut.current.has(n))||r[n]===void 0||("
+TOAST_ANCHOR = "toast.error=(e,t={})=>toast({...t,message:e,type:`error`})"
+TOAST_PATCH = (
+    "toast.error=(e,t={})=>{try{window.__wbDiag&&window.__wbDiag(`toast.error`,"
+    "{message:String(e),stack:(new Error).stack})}catch(ww){}"
+    "return toast({...t,message:e,type:`error`})}"
+)
+TOAST_MARK = "window.__wbDiag&&window.__wbDiag(`toast.error`"
 
 
 def find_router_asset(assets: Path):
@@ -162,6 +171,20 @@ def find_auth_asset(assets: Path):
     return matches[0][0], matches[0][1], None
 
 
+def find_toast_asset(assets: Path):
+    matches = []
+    for path in sorted(assets.glob("toast-manage-*.js")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if TOAST_ANCHOR in text or TOAST_MARK in text:
+            matches.append((path, text))
+    if len(matches) != 1:
+        return None, None, f"toast_chunks={[p.name for p, _ in matches]}"
+    return matches[0][0], matches[0][1], None
+
+
 def write_with_backup(path: Path, data: bytes):
     backup = path.with_suffix(path.suffix + ".wb-orig")
     if not backup.exists():
@@ -207,8 +230,13 @@ def main(argv):
         print(err, file=sys.stderr)
         return 2
     auth_patched = AUTH_MARK in auth_src
-    if host_patched and router_patched and lexiang_patched and flat_patched and auth_patched:
-        print(f"already patched: {host_path}, {lexiang_path}, {flat_path}, {auth_path}")
+    toast_path, toast_src, err = find_toast_asset(assets)
+    if err:
+        print(err, file=sys.stderr)
+        return 2
+    toast_patched = TOAST_MARK in toast_src
+    if host_patched and router_patched and lexiang_patched and flat_patched and auth_patched and toast_patched:
+        print(f"already patched: {host_path}, {lexiang_path}, {flat_path}, {auth_path}, {toast_path}")
         return 0
 
     host_out = host_src
@@ -269,6 +297,13 @@ def main(argv):
             return 2
         auth_out = auth_src.replace(AUTH_ANCHOR, AUTH_PATCH, 1)
 
+    toast_out = toast_src
+    if not toast_patched:
+        if toast_src.count(TOAST_ANCHOR) != 1:
+            print(f"anchor_count(toast)={toast_src.count(TOAST_ANCHOR)} in {toast_path}", file=sys.stderr)
+            return 2
+        toast_out = toast_src.replace(TOAST_ANCHOR, TOAST_PATCH, 1)
+
     try:
         if host_out != host_src:
             backup = write_with_backup(host_path, host_out.encode("utf-8"))
@@ -289,6 +324,11 @@ def main(argv):
             backup = write_with_backup(auth_path, auth_out.encode("utf-8"))
             print(f"patched {auth_path}: bytes {len(auth_src)} -> {len(auth_out)}")
             print("sha256", hashlib.sha256(auth_out.encode("utf-8")).hexdigest())
+            print(f"backup {backup}")
+        if not toast_patched:
+            backup = write_with_backup(toast_path, toast_out.encode("utf-8"))
+            print(f"patched {toast_path}: bytes {len(toast_src)} -> {len(toast_out)}")
+            print("sha256", hashlib.sha256(toast_out.encode("utf-8")).hexdigest())
             print(f"backup {backup}")
     except OSError as exc:
         print(f"cannot write renderer assets: {exc}", file=sys.stderr)
