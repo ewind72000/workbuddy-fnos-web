@@ -1119,7 +1119,24 @@
   window.__hostPlatformProbe = Object.freeze({ resolvedBy: 'browser' });
   window.__WORKBUDDY_VERSION__ = VERSION;
   window.__workbuddyStartupPerfD = { drain: () => [] };
-  window.__workbuddyDevtoolsTerminal = { attach: () => () => {} };
+  // Web 适配层没有桌面主进程的本地 PTY 终端能力。提供与 Electron preload 同形的
+  // 完整 bridge（list/create/close/rename/attach/poll/input/resize/detach），
+  // 避免渲染层 useConversationTerminals 调 list() 时抛 "t.list is not a function"。
+  window.__workbuddyDevtoolsTerminal = {
+    list: async () => [],
+    create: async () => {
+      throw new Error('Web 模式下暂不支持终端');
+    },
+    close: async () => ({ ok: true }),
+    rename: async (sessionId, title) => ({ id: sessionId, title, cwd: '', status: 'exited' }),
+    attach: async () => {
+      throw new Error('Web 模式下暂不支持终端');
+    },
+    poll: () => ({ events: [] }),
+    input: async () => {},
+    resize: async () => {},
+    detach: async () => {},
+  };
   window.__workbuddyResourceMonitor = { on: () => () => {} };
   window.__wbWebAdapter = true;
 

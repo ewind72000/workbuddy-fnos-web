@@ -28,6 +28,8 @@ for needle in \
     grep -q "$needle" "$ADAPTER/server.mjs" || fail "LOCAL_REQUESTS 缺少 $needle"
 done
 grep -q "installCoverUrlBridge" "$ADAPTER/shim.js" || fail "shim 缺少 installCoverUrlBridge"
+grep -Fq "window.__workbuddyDevtoolsTerminal = {" "$ADAPTER/shim.js" || fail "shim 缺少终端桥 stub"
+grep -Fq "list: async () => []" "$ADAPTER/shim.js" || fail "shim 终端桥缺少 list"
 grep -q "tokenPrefix}/_wb/ext/" "$ADAPTER/server.mjs" || fail "扩展资源 URL 未带 token 路径"
 grep -q "wb-cover://cover/?u=" "$ADAPTER/shim.js" || fail "shim 缺少 wb-cover 还原"
 grep -Fq "url.pathname === '/_wb/diag'" "$ADAPTER/server.mjs" || fail "server 缺少前端诊断上报路由"
