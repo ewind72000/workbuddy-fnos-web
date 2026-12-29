@@ -260,8 +260,11 @@ NODE
 
 echo "[7] switching page + corrupt mode"
 printf '{"phase":"stopping-old","mode":"web","reason":"switching"}\n' > "$STATE_FILE"
-req GET "/_wb/health" 503
+# 切换途中进程仍存活：health 必须回 200（否则 App Center 判 APP_CRASH 并清图标），仅 ready=false
+req GET "/_wb/health" 200
 [ "$(json_get switching)" = "true" ] || fail "health switching"
+[ "$(json_get ready)" = "false" ] || fail "health ready should be false while switching"
+[ "$(json_get ok)" = "true" ] || fail "health ok should be true while switching"
 req GET "/$TOKEN/" 503
 body_has "模式切换中"
 body_has "模式控制面板"

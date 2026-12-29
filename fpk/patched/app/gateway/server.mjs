@@ -655,15 +655,17 @@ const server = http.createServer((req, res) => {
         const state = currentState();
         const switching = Boolean(state && state.switching);
         const ready = mode !== null && !switching;
+        // 模式切换途中进程仍存活，健康探测必须回 200，否则 App Center 会判 APP_CRASH 并清掉桌面图标
+        const healthy = mode !== null;
         const body = JSON.stringify({
-            ok: ready,
+            ok: healthy,
             service: 'workbuddy-gateway',
             ready,
             mode: mode || 'invalid',
             phase: state ? state.phase : 'ready',
             switching,
         });
-        res.writeHead(ready ? 200 : 503, {
+        res.writeHead(healthy ? 200 : 503, {
             'Content-Type': 'application/json; charset=utf-8',
             'Content-Length': Buffer.byteLength(body),
             'Cache-Control': 'no-store',
