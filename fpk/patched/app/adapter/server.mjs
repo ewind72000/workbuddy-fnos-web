@@ -29,6 +29,8 @@ import http from 'node:http';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
@@ -260,6 +262,126 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+// ============================================================================
+// 4.x 静态资源内容协商：gzip 压缩 + ETag/304 缓存校验
+// ============================================================================
+// renderer 资产约 47MB / 800+ 个请求且上游未压缩；无压缩时慢网打开需要几十秒，
+// 会先撞上骨架页 25s 启动看门狗（见 skeleton-bootstrap.js）显示「启动失败」。
+// 这里对文本类静态资源做按需 gzip（结果按文件大小+mtime 缓存）并输出 ETag，
+// 浏览器再次打开发 If-None-Match 时直接 304，不再重下整个文件。
+const gzipAsync = promisify(zlib.gzip);
+const STATIC_COMPRESSIBLE_EXT = new Set([
+  '.html', '.js', '.mjs', '.css', '.json', '.map', '.svg', '.txt', '.xml',
+]);
+const STATIC_COMPRESS_MIN_BYTES = 1024;
+const STATIC_GZIP_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+const staticGzipCache = new Map(); // key -> { body, size, mtimeMs }
+const staticGzipInflight = new Map(); // key -> Promise<Buffer>
+let staticGzipCacheBytes = 0;
+
+function staticEtagOf(fileStat) {
+  return `W/"${fileStat.size.toString(16)}-${Math.floor(fileStat.mtimeMs).toString(16)}"`;
+}
+
+function staticIfNoneMatch(req, etag) {
+  const header = req.headers['if-none-match'];
+  if (!header) return false;
+  const clean = (v) => String(v).trim().replace(/^W\//, '');
+  const target = clean(etag);
+  return String(header).split(',').some((part) => {
+    const v = part.trim();
+    return v === '*' || clean(v) === target;
+  });
+}
+
+function staticAcceptsGzip(req) {
+  const header = String(req.headers['accept-encoding'] || '');
+  for (const part of header.split(',')) {
+    const [rawToken, ...params] = part.trim().split(';');
+    const token = rawToken.trim().toLowerCase();
+    if (token !== 'gzip' && token !== 'x-gzip') continue;
+    const q = params.map((p) => p.trim()).find((p) => p.toLowerCase().startsWith('q='));
+    if (!q) return true;
+    const value = Number.parseFloat(q.slice(2));
+    return value > 0;
+  }
+  return false;
+}
+
+async function staticGzipBody(cacheKey, realFile, fileStat) {
+  const cached = staticGzipCache.get(cacheKey);
+  if (cached && cached.size === fileStat.size && cached.mtimeMs === fileStat.mtimeMs) {
+    return cached.body;
+  }
+  let inflight = staticGzipInflight.get(cacheKey);
+  if (!inflight) {
+    inflight = (async () => {
+      const raw = await fsp.readFile(realFile);
+      return await gzipAsync(raw, { level: 5 });
+    })().finally(() => staticGzipInflight.delete(cacheKey));
+    staticGzipInflight.set(cacheKey, inflight);
+  }
+  const body = await inflight;
+  if (cached) staticGzipCacheBytes -= cached.body.length;
+  staticGzipCache.set(cacheKey, { body, size: fileStat.size, mtimeMs: fileStat.mtimeMs });
+  staticGzipCacheBytes += body.length;
+  while (staticGzipCacheBytes > STATIC_GZIP_CACHE_MAX_BYTES && staticGzipCache.size > 0) {
+    const oldestKey = staticGzipCache.keys().next().value;
+    const oldest = staticGzipCache.get(oldestKey);
+    staticGzipCache.delete(oldestKey);
+    staticGzipCacheBytes -= oldest.body.length;
+  }
+  return body;
+}
+
+async function serveStaticAsset(req, res, realFile, fileStat, cacheNamespace) {
+  const ext = path.extname(realFile).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const etag = staticEtagOf(fileStat);
+  const commonHeaders = {
+    'Cache-Control': 'no-cache',
+    'ETag': etag,
+    'Vary': 'Accept-Encoding',
+  };
+  if (staticIfNoneMatch(req, etag)) {
+    res.writeHead(304, commonHeaders);
+    res.end();
+    return;
+  }
+  const compressible = STATIC_COMPRESSIBLE_EXT.has(ext) && fileStat.size >= STATIC_COMPRESS_MIN_BYTES;
+  if (compressible && staticAcceptsGzip(req)) {
+    try {
+      const cacheKey = `${cacheNamespace}\u0000${realFile}`;
+      const body = await staticGzipBody(cacheKey, realFile, fileStat);
+      res.writeHead(200, {
+        ...commonHeaders,
+        'Content-Type': contentType,
+        'Content-Encoding': 'gzip',
+        'Content-Length': body.length,
+      });
+      if (req.method === 'HEAD') res.end();
+      else res.end(body);
+      return;
+    } catch (err) {
+      writeLog('static-gzip-failed', realFile, String(err?.message || err));
+    }
+  }
+  res.writeHead(200, {
+    ...commonHeaders,
+    'Content-Type': contentType,
+    'Content-Length': fileStat.size,
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(realFile);
+  stream.on('error', () => {
+    try { res.destroy(); } catch {}
+  });
+  stream.pipe(res);
+}
+
 const { WebSocketServer } = createRequire(path.join(APP_ROOT, 'package.json'))('ws');
 
 // ============================================================================
@@ -422,6 +544,12 @@ class DaemonLink {
       WORKBUDDY_MENU_LOCALE: process.env.WB_LOCALE || 'zh-CN',
       WORKBUDDY_IS_PACKAGED: '1',
       WORKBUDDY_FS_PROTECTION_ROLE: 'daemon',
+      // Web 模式没有 Electron 主进程托管的 sandbox-center；让 daemon 启动链
+      // 复用 server.js 自带的 assembleSandboxCenterHost（认证态取 uid），
+      // 并把 spawn-if-missing 透传给 CLI 作为兜底。
+      WORKBUDDY_WEB_SHARED_CENTER: '1',
+      CODEBUDDY_SANDBOX_CENTER_START_MODE:
+        process.env.CODEBUDDY_SANDBOX_CENTER_START_MODE || 'spawn-if-missing',
       TMPDIR: WB_TMP_DIR,
       TMP: WB_TMP_DIR,
       TEMP: WB_TMP_DIR,
@@ -1206,7 +1334,8 @@ async function serveIndex(res, withCookie) {
   let html = await fsp.readFile(path.join(UI_ROOT, 'index.html'), 'utf8');
   // 注入真实的 profile configDir，避免 shim.js 把 /data/.workbuddy 写死。
   const configLiteral = JSON.stringify(PROFILE_DIR).replace(/</g, '\\u003c');
-  const shim = `<script>window.__WB_CONFIG_DIR__=${configLiteral};</script>\n  <script src="/_wb/shim.js"></script>`;
+  const logFolderLiteral = JSON.stringify(LOG_FOLDER).replace(/</g, '\\u003c');
+  const shim = `<script>window.__WB_CONFIG_DIR__=${configLiteral};window.__WB_LOG_DIR__=${logFolderLiteral};</script>\n  <script src="/_wb/shim.js"></script>`;
   if (html.includes('<head>')) html = html.replace('<head>', `<head>\n  ${shim}`);
   else html = shim + html;
   const headers = { 'Content-Type': MIME_TYPES['.html'], 'Cache-Control': 'no-store' };
@@ -1258,6 +1387,34 @@ const httpServer = http.createServer(async (req, res) => {
   if (!entryToken && !hasValidToken(req, url)) {
     res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('unauthorized — open WorkBuddy from the fnOS desktop entry');
+    return;
+  }
+  // 前端诊断上报：浏览器端捕获的 toast/异常原文写入 adapter.log，便于排查
+  // 只在用户设备上出现的渲染层错误（如 “t.list is not a function”）。
+  if (url.pathname === '/_wb/diag') {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { Allow: 'POST' });
+      res.end('method not allowed');
+      return;
+    }
+    if (!isOriginAllowed(req)) {
+      res.writeHead(403);
+      res.end('cross-origin request rejected');
+      return;
+    }
+    try {
+      const raw = await readLimitedBody(req, 32 * 1024);
+      let parsed;
+      try { parsed = JSON.parse(raw.toString('utf8')); }
+      catch { parsed = { kind: 'unparsed', raw: raw.toString('utf8').slice(0, 4000) }; }
+      writeLog('frontend-diag', JSON.stringify(parsed).slice(0, 12000));
+      res.writeHead(204);
+      res.end();
+    } catch (err) {
+      const tooLarge = err && err.code === 'ETOLARGE';
+      res.writeHead(tooLarge ? 413 : 400);
+      res.end(tooLarge ? 'too large' : 'bad request');
+    }
     return;
   }
   if (url.pathname === '/_wb/mcp-callback') {
@@ -1316,13 +1473,7 @@ const httpServer = http.createServer(async (req, res) => {
         if (!realFile.startsWith(realRoot + path.sep)) continue;
         const fileStat = await fsp.stat(realFile);
         if (!fileStat.isFile()) continue;
-        res.writeHead(200, {
-          'Content-Type': MIME_TYPES[path.extname(realFile).toLowerCase()] || 'application/octet-stream',
-          'Content-Length': fileStat.size,
-          'Cache-Control': 'no-cache',
-        });
-        if (req.method === 'HEAD') res.end();
-        else fs.createReadStream(realFile).pipe(res);
+        await serveStaticAsset(req, res, realFile, fileStat, 'ext');
         served = true;
         break;
       } catch {}
@@ -1362,11 +1513,7 @@ const httpServer = http.createServer(async (req, res) => {
     }
     const fileStat = await fsp.stat(realFile);
     if (fileStat.isFile()) {
-      res.writeHead(200, {
-        'Content-Type': MIME_TYPES[path.extname(realFile).toLowerCase()] || 'application/octet-stream',
-        'Content-Length': fileStat.size,
-      });
-      fs.createReadStream(realFile).pipe(res);
+      await serveStaticAsset(req, res, realFile, fileStat, 'renderer');
       return;
     }
   } catch {}

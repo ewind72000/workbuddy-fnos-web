@@ -498,3 +498,116 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 - **文档**：README 双模式入口说明与测试覆盖列表、`docs/dual-mode-plan.md` §4.2/§10/§12/§13 同步更新（历史实测记录标注「方案 A 后为 302，见 §21」）。
 - **构建产物**（2026-12-27 23:10，含 Content-Length 去重修正）：`dist/workbuddy-5.11.8-x86.fpk`，606,425,971 字节，sha256 `92f9266aafa2aa0d84a97f5110c0e0594095d97401161cffba67fdfa97a248ae`，manifest checksum `c54554aa4aee33bf5ac5a45955731d15`；已从 fpk 解包复核 `gateway/server.mjs` sha256 `f66429b4b3d74120e381d92c496241b15365400f8c3005aaccae0506784941c5` 与仓库一致；旧构建留存为 `dist/workbuddy-5.11.8-x86.pre-r3.fpk`。
 - **部署与复验**：gateway 位于 `/vol2/@appcenter/workbuddy/gateway/server.mjs`，需 root 更新并停止/启动应用；可运行 `bash scripts/gateway-hotfix-deploy.sh`（root，备份后替换并重启、等 health），或在 App Center 安装新 fpk。首版（无头去重修正）部署后实测桌面模式 `/<令牌>/` 与 `/<令牌>/desktop` 均 302 到 `/<令牌>/desktop/`、`/<令牌>/desktop/` 返回 200，但浏览器提示 `ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_LENGTH`；已修复并重构建，**待重新部署复验**（本会话无写权限）。
+
+## 22. Web 模式乐享授权 iframe 修复与 ima 浏览器登录限制（2026-12-28）
+
+- **用户反馈**（2026-12-27）：Web 模式下「发现 → ima」和「发现 → 乐享知识库」仍异常。
+- **乐享授权页空白根因**：`auth-*.js` 的 `AuthGuide` 在 `authorizing` 状态用 `document.createElement(\`webview\`)` 承载授权页，普通浏览器没有 `<webview>` 元素，点击「立即前往授权」后主区域保持空白（已复现 innerHTML 只有空容器）。CDP 实测在页面 DOM 将 `webview` 替换为同 `src` 的 iframe 后，乐享登录页（微信扫码/企业微信/统一身份）正常加载；`GET /console/as/p/connector/oauth/lexiang-ol/connect` 未见 X-Frame-Options/CSP frame 限制。
+- **修复**：`scripts/patch_runtime_renderer.py` 新增 `AUTH_ANCHOR` 唯一锚点替换：`document.createElement(window.__wbWebAdapter?\`iframe\`:\`webview\`)`；Web 适配层（`window.__wbWebAdapter=true`，由 adapter 注入的 shim 设置）用 iframe，Electron 桌面模式未注入 shim，保持 webview。`tests/adapter/selftest_adapter_p1.sh` fixture 新增 `auth-test.js` 断言与幂等重跑；`p1-hotfix-deploy.sh` 备份 `auth-*.js`。真实构建资产验证：`auth-Cma0hy6X.js` 11562 → 11593 字节，补丁脚本幂等通过。
+- **ima 普通浏览器限制**：ima 远端页 `https://ima.qq.com/open-wikis` 的主 bundle 用 `/workbuddy|learnbuddy/i.test(navigator.userAgent)` 决定宿主桥：命中才 `import('./lib-DaU4zH6F.js')` 的 `WorkBuddyBridge`（可向 WorkBuddy 请求 ima token）；普通浏览器 UA 走 `new WOt` 空实现，`getToken` 抛 `Method not implemented.`，因此显示「登录一下，即可开启你的专属知识库 / 立即登录」。实测：普通 UA 下 url 追加 `_host=workbuddy` 无效（lib 只在 UA 命中时才被 import）；CDP 强制 WorkBuddy UA 可显示知识库；点击 iframe 内「立即登录」可正常弹出「微信扫码登录」面板（DOM click 验证）。结论：Web 模式普通浏览器需用户在 ima 面板内用 ima 账号扫码登录（独立登录态），无法通过 WorkBuddy 账号免登；桌面模式（Electron UA 含 WorkBuddy）保持免登。未采用代理改写远端脚本的方案。
+- **部署**：渲染资产位于 `/vol2/@appcenter/workbuddy/runtime/renderer/assets`（属主 workbuddy），本会话无写权限；需用户 root 运行 `bash scripts/p1-hotfix-deploy.sh`（备份 auth-*.js、应用补丁、重启应用并等 health）或安装新 fpk，之后强制刷新浏览器页面获取新 `auth-*.js`。
+- **构建产物**（2026-12-28 00:06）：`dist/workbuddy-5.11.8-x86.fpk`，606,419,315 字节，sha256 `3b30638492e9831f094cb06b7ee6f04d97aaf3e59c08f5153750ac696b59623d`，manifest checksum `578db3b2dfcaa912252d7eb8e4d121a8`；解包复核 `runtime/renderer/assets/auth-Cma0hy6X.js` sha256 `914100392e216126035acb19af9a52e2c81cb6ca4cd2d885b77dfdb9b21e4bca`、含补丁标记 1 处；旧构建留存 `dist/workbuddy-5.11.8-x86.pre-r4.fpk`。
+
+## 23. 手机端「t.list is not a function」诊断补丁（2026-12-28）
+
+- **现象**：用户从飞牛手机 App 打开 WorkBuddy（Web 模式）时，从会话列表打开定时任务运行记录没反应；在定时任务里点击某个定时任务定义打开会话，弹红色 toast「t.list is not a function」；之前日期多次执行的历史会话点开也没反应。桌面浏览器与无头 Chromium（含移动端 UA/视口、普通 UA）均未复现；daemon 日志中 `wb:conversations:get` 等调用均成功，`adapter.log` 无对应错误。toast 为渲染层 `toast.error`，原文可能来自某个 catch 的 `e.message`（如 `createConversation` 的 `Y.error(n.message)`），需拿到真实调用栈才能定位。
+- **方案 A（用户选定）**：临时前端错误上报补丁，不动业务逻辑。
+  - `fpk/patched/app/adapter/shim.js`：新增 `createDiagReporter()`/`installConsoleDiag()`/`window.__wbDiag`。捕获 `error`、`unhandledrejection`、含 `is not a function|Cannot read propert|TypeError` 的 `console.error`（去重发送），携带最近 12 次点击轨迹、`location.href`、UA、视口；通过 `navigator.sendBeacon` POST 到 `/<令牌>/_wb/diag`（令牌取当前路径首段；退回 `/_wb/diag`）。
+  - `fpk/patched/app/adapter/server.mjs`：新增鉴权后的 `POST /_wb/diag`（同源校验 + 32KB 限制，JSON 写入 `adapter.log`，`writeLog('frontend-diag', ...)`）；静态渲染资源响应加 `Cache-Control: no-cache`，让手机端拿到最新 bundle。
+  - `scripts/patch_runtime_renderer.py`：新增第 6 个补丁，把 `toast-manage-*.js` 中的 `toast.error=(e,t={})=>toast({...t,message:e,type:\`error\`})` 包一层，在 `toast.error` 调用时把 `message` 与 `new Error().stack` 发给 `window.__wbDiag`；幂等标记 `window.__wbDiag&&window.__wbDiag(\`toast.error\``。已用生产 5 个资产文件副本验证：`toast-manage-CJtDguZ8.js` 7027 → 7143 字节，二次运行输出 already patched，`node --check` 通过。
+  - `tests/adapter/selftest_adapter_p1.sh`：新增 `_wb/diag` 路由、`window.__wbDiag`、toast fixture 断言；`bash tests/adapter/selftest_adapter_p1.sh` 全部通过。
+  - `scripts/p1-hotfix-deploy.sh`：备份 `toast-manage-*.js`；health 通过后提示 `grep frontend-diag /vol2/@appdata/workbuddy/logs/adapter.log`。
+- **部署与下一步**：需用户 root 执行 `bash scripts/p1-hotfix-deploy.sh`（会重启 WorkBuddy 应用）。之后在手机端复现报错，读取 `adapter.log` 中 `frontend-diag` 条目即可得到报错原文、调用栈与最近点击轨迹，再据此修复根因。
+
+## 24. 手机端会话内容骨架/运行记录点击无反应修复（2026-12-28）
+
+- **现象**（2026-12-28 09:52）：手机 Web 模式下会话列表的单独会话可以点开，但进入后一直骨架无数据；定时任务「运行记录」中的会话点击「没有反应」。
+- **根因 1（历史找不到）**：2026-12-26 路径改写只把 DB `sessions.cwd` 改到 `/vol2/...` 新路径，`projects/` 历史目录名仍按旧 cwd 压缩（`home-ewind72000-WorkBuddy-…`）。daemon 的 `resolveWorkspaceProjectKeyCandidates()` 按新 cwd 算 `vol2-@appdata-workbuddy-workspace-WorkBuddy-…`，在 `projects/` 下找不到会话 jsonl（daemon.log 记 `history-missing`），前端渲染层只拿到空会话；`conversations:get` 本身成功，所以界面不报错。同类状态也解释了运行记录点开后主区空白。
+- **修复 1**：新增 `scripts/fix-projects-legacy-links.py`，按 `project_key(cwd)=cwd.replace("/","-").lstrip("-")` 计算期望目录，把旧目录中的 `<sid>.jsonl` 与 `<sid>/` 子树以硬链接补到期望目录（只增不改/不覆盖/幂等；`--apply` 需 root；多源默认跳过，`--ambiguous newest|oldest|largest` 取舍；`--include-deleted` 可选）。dry-run：551 会话，已在位 15，待补 503（含 1 多源 `511add72`、12 无源、20 已删除），将新建 459 目录、5801 硬链接。已在真实生产副本与合成数据上验证脚本逻辑与幂等。
+- **根因 2（窄屏抽屉遮挡）**：运行记录详情面板在手机（≤640px）下是覆盖主区的全屏抽屉（`layout-window-frame__aside is-window is-drawer`），点击记录后路由已跳到会话、主区在背后渲染，但抽屉仍盖住全部内容，用户观感为「点击没反应」；点击时调用的 `AutomationRunsDetailPanel` 还会 `c.detail.open(...)`，路由带 `automationId&recordId` 时 `AutomationRouteProvider` 的 effect 还会自动重开抽屉。
+- **修复 2**：`scripts/patch_runtime_renderer.py` 新增第 7 个补丁（`common-*.js`）：窄屏且非 artifact 详情时点击记录改为 `l.close()`（关闭抽屉）后 `a('/conversation/<id>')`；窄屏下 `AutomationRouteProvider` 的自动打开 effect 加 `window.innerWidth>640` 守卫。补丁锚点各 1 次命中，生产资产副本验证 6666759→6666821 字节、`node --check` 通过、重复运行幂等。
+- **部署**：`scripts/p1-hotfix-deploy.sh` 备份新增 `common-*.js`；新增 `scripts/p2-hotfix-deploy.sh`（root）：先 `fix-projects-legacy-links.py --apply`，再执行 P1 热修复（含重启应用），需用户执行。自测 `tests/adapter/selftest_adapter_p1.sh` 增加 common fixture 断言并通过。
+
+## 25. PC 浏览器慢网「启动失败」误报修复：静态资源 gzip + ETag 与骨架页超时放宽（2026-12-28）
+
+- **现象**：用户反馈手机端已正常；PC 浏览器从飞牛网址点 WorkBuddy 图标，网速慢时弹出「启动失败」+「重启」弹窗（背景为骨架占位），等很久后界面才显示。
+- **根因 1（超时看门狗）**：`runtime/renderer/skeleton/skeleton-bootstrap.js` 在加载后 `setTimeout(()=>{b||V()},25e3)`（25 秒）未收到启动完成即调用 `V()` 显示 `#sk-overlay`（「启动失败」/「重启」，按钮发送 `app:restart`）。Web 模式下 shim 提供 `window.workbuddyDesktop.ipcRenderer`，看门狗生效；应用挂载完成后由 `window.__removeSkeleton()` 移除骨架。无头实测本地加载骨架移除耗时 6.56s。
+- **根因 2（首屏体积）**：CDP Network 实测首屏本地 28471 请求 801 次、约 47.75MB，0 个响应带 `Content-Encoding`；渲染资产服务（`adapter/server.mjs`）仅 `Cache-Control: no-cache` 无 ETag/Last-Modified、不压缩，每次打开全量重下（`common-DsqQVhiZ.js` 6.67MB、`editor.api2` 3.93MB、`esm-DyAPoyKW.js` 3.49MB 等）；gzip -5 估算 796 个文件共约 12.23MB。网关只透传（web 模式 `injectPath` 未设置时保留 Accept-Encoding）。
+- **修复 A（`fpk/patched/app/adapter/server.mjs`）**：新增 `serveStaticAsset`，renderer 静态服务与 `/_wb/ext/` 共用：文本类扩展（js/mjs/css/html/json/map/svg/txt/xml）≥1KB 且请求 `Accept-Encoding` 接受 gzip 时返回 `Content-Encoding: gzip`（level 5，异步压缩，按 size+mtime 缓存，LRU 上限 48MB，同文件并发压缩合并）；所有静态响应带弱 ETag `W/"<size>-<mtime>"` 与 `Vary: Accept-Encoding`，`If-None-Match` 命中返回 304；`Cache-Control: no-cache` 保留，二次打开仅做校验；HEAD 只返回头；gzip 失败回落明文流。
+- **修复 B（`scripts/patch_runtime_renderer.py`）**：新增骨架页唯一锚点补丁 `setTimeout(()=>{b||V()},25e3)` → `setTimeout(()=>{b||V()},window.__wbWebAdapter?12e4:25e3)`：Web 适配层放宽到 120 秒，Electron 桌面模式保持 25 秒；幂等标记 `window.__wbWebAdapter?12e4:25e3`。基准锚点在线上 80,655 字节文件命中 1 次，补丁后 80,682 字节，`node --check` 通过。
+- **部署**：`scripts/p1-hotfix-deploy.sh` 备份新增 `skeleton-bootstrap.js` 并回收 skeleton 目录 root 属主 JS；用户 root 执行 `bash scripts/p1-hotfix-deploy.sh` 即可（覆盖 server.mjs + 运行全部 renderer 补丁 + 重启应用）。
+- **测试**：新增 `tests/adapter/selftest_static_assets.mjs`（从 server.mjs 提取静态处理代码起本地 HTTP 服务，断言 gzip 可还原、304 无体、明文 Content-Length、HEAD）并接入 `tests/adapter/selftest_adapter_p1.sh`；selftest 增加 gzip/ETag 与骨架页 fixture 断言；`bash tests/adapter/selftest_adapter_p1.sh` 全部通过（含幂等重跑与缺锚点失败路径）。
+
+## 26. Web 模式顶栏搜索与导航栏菜单修复（2026-12-28）
+
+- **现象**：Web 模式下点击主界面左上角「搜索」按钮无任何反应；点击顶栏「编辑 / 窗口 / 帮助 / 关于」菜单项（设置、关于 WorkBuddy、检查更新、诊断工具、资源占用、打开日志目录、意见反馈、编辑操作等）也没有反应，个别项报错或静默失败。
+- **根因**：桌面端这些能力由 Electron 主进程提供：搜索按钮调用 `wb.windows.open({appId:'global-search'})`，需要 `WindowsService` 创建独立窗口；菜单命令调用 `executeMenuCommand`（部分经 `window.__wbHostMenuCommand`），需要主进程 fallback 处理。Web 适配层原先没有 `wb:windows:*` handler，`executeMenuCommand` 经 `hostInvoke` 或 daemon transition 的 `message` 请求转发给守护进程后返回 `No handler`，渲染层 `.catch(()=>{})` 吞掉错误，因此表现为点击无反应。
+- **实现（`fpk/patched/app/adapter/shim.js`）**：
+  - 新增 `createWebWindowManager`：在浏览器内提供同形窗口服务。注册 main / global-search / settings / conversation / image-viewer / office / buddy-app / im-* / wechat-chat-history / developer-profile 等窗口应用，iframe 加载 `?windowAppId=<appId>&windowKind=...&windowId=window:<appId>:<uuid>&windowPreset=...&token=...`；支持单实例策略复用、窗口层级/任务栏/拖动/最小化/最大化/关闭/焦点、`wb:windows:*` 完整方法（`open/list/getSelf/getInitialPayload/postMessage/consumeMessages/ackMessage/focus/closeById/navigate/minimize/maximize/unmaximize/reload/...`）、事件 `wb:windows:opened/closed/stateChanged/message` 与 `navigate` 投递（main 窗口经 SDK 事件总线消费，子窗口经 `postMessage` 投递）；主窗口失焦后浮层窗口最小化到任务栏，点击主区域或任务栏恢复。
+  - 本地拦截 `wb:windows:*`、`wb:$bridge:*`（仅订阅相关事件名）与 `executeMenuCommand`：`HostBridge` 通过 `createLocalHostInvoker` 优先本地处理，子窗口通过同源 `postMessage` RPC 转发到父窗口；`TransportBridge` 对 `message` 帧中的 `executeMenuCommand` 请求本地执行并按 `response/error` 格式回包，避免发往 daemon 得到 `No handler`；新增 `window.__wbHostMenuCommand = (commandId) => runMenuCommand(commandId)`。
+  - 菜单命令本地实现：打开设置窗口（`settings`，默认定位「设置」tab）、关于弹窗（Web 模式说明 + 版本号）、检查更新/下载/安装更新提示（提示在 fnOS 应用中心更新）、诊断工具/网络检测/资源占用/意见反馈（经 SDK host event 打开对应弹窗）、打开日志目录（提示服务器日志路径）、编辑菜单（撤销/重做/剪切/复制/粘贴/全选，优先输入框，粘贴走 `navigator.clipboard` 并带降级提示）；不支持项（退出、退出应用、DevTools、复制用户 ID、自定义环境/环境切换、性能录制、IOA 开关）给出明确 toast 提示。
+  - 其他：`window.__workbuddyResourceMonitor` 补齐 `sample()`/`subscribe()` 同形快照（基于 `performance.memory`，不虚报 CPU），使「资源占用」弹窗可挂载；`server.mjs` 在首页 shim 配置中注入 `window.__WB_LOG_DIR__` 供「打开日志目录」使用。
+- **验证**：CDP 9222 真实浏览器（测试脚手架 `/tmp/wb-test-harness.mjs`，控制口 127.0.0.1:9333）实测：搜索按钮打开 global-search 窗口、搜索结果跳转主窗口并聚焦、Esc 关闭；帮助→设置/诊断工具/资源占用/打开日志目录/意见反馈、关于→关于 WorkBuddy/检查更新提示、编辑→全选（textarea 选区 0..11）均通过；`node --check` 通过。
+- **部署**：无新增运行依赖，用户 root 执行 `bash scripts/p1-hotfix-deploy.sh`（覆盖 `server.mjs`/`shim.js` 并重启 WorkBuddy 应用）即可生效。
+
+## 27. 手机端内嵌窗口与第三方应用显示修复（2026-12-28）
+
+- **现象**：在约 360 CSS px 宽的移动 WebView 中，设置窗口顶部导航仍按桌面双列竖排；「发现 → ima」显示为被缩小的桌面页，登录入口尺寸极小/点击后登录失败；「发现 → 乐享知识库」授权页可显示，但移动登录页点「微信登录」后报 `ERR_UNKNOWN_URL_SCHEME`（移动页用 `weixin://dl/business?...` 深链拉起微信）。
+- **根因**：
+  1. 主壳移动布局由 `useShellLayoutFacts` 按 600px 断点（24px 回滞）计算，`useMobileLayoutBodyClass` 给 `<body>` 加 `wb-mobile-layout`；设置等独立窗口不跑该 hook。
+  2. `.layout-window-frame` 行内 `min-width:400px`，360/390 视口下乐享授权 iframe 溢出被裁切。
+  3. `ima.qq.com/open-wikis` 为固定 880px 桌面页面（容器 `min-width:880px`）；普通浏览器 UA 下其宿主桥走占位实现（仅 `WorkBuddy/LearnBuddy` UA 才加载 `WorkBuddyBridge`），无法复用 WorkBuddy 已登录的 ima 授权（daemon `extensions.invoke('ima','authStatus')` 已 authed），因此在 Web 中只能出现「立即登录」；把页面整体等比缩小后字号约 0.35 倍，登录入口仍难用且嵌套登录 iframe 在部分 WebView 中报「页面错误」。
+  4. 乐享移动登录页对微信登录使用深链，普通 WebView 无法处理；页面自身另有「手机号」「腾讯统一身份」入口可正常使用。
+- **实现（`fpk/patched/app/adapter/shim.js`）**：
+  - `installMobileLayoutFixes()`：窄屏（`innerWidth < 600`，`>= 624` 退出）同步 `body.wb-mobile-layout`；注入 `@media (max-width:599.98px){.layout-window-frame{min-width:0!important}}`；不再缩放 ima iframe。
+  - `installMobileImaPanel()`：窄屏且 `.ima-library-view` 可见时挂原生面板 `#wb-ima-mobile-root.wb-ima-m`（顶部返回/标题/新窗口打开/刷新、知识库搜索与库内搜索、面包屑、分组卡片、文件夹与分页、文件预览），容器加 `wb-ima-m-host` 隐藏官方 iframe；宽屏或不可见时卸载（保留状态）。数据通过 `window.wb.extensions.invoke('ima', …)` 调用 `kbList`/`kbSearch`/`filesList`/`filesSearch`/`filesViewUrl`/`filesContent`；预览规则：图片 `download_url`，text/markdown `filesContent`，笔记给提示，PDF/Office 等使用 `preview_url` iframe（顶部提示可在新窗口打开），其余给不支持提示。全部文本用 `textContent` 渲染。
+  - `installMobileLexiangHint()`：窄屏且 `.lexiang-auth-webview-container` 中存在 `iframe.lexiang-auth-webview` 时加 `wb-lexiang-m-host`（iframe 自适应剩余高度）并在顶部插入 `.wb-lexiang-m-hint` 提示（改用「其他登录方式」的手机号或腾讯统一身份，或电脑端授权）与「刷新授权页」按钮；宽屏移除。
+- **验证**：`node --check`、`bash tests/adapter/selftest_adapter_p1.sh` 通过；CDP 移动端（360×800，模拟 Android WebView UA，脚手架 `/tmp/mob-harness.mjs` 控制口 9334 拦截 `/_wb/shim.js` 注入本地 shim）：设置窗口 iframe body 含 `wb-mobile-layout`、导航横向滚动；ima 面板列出个人/共享知识库（even的知识库 30646、小苹果错题本 21、股票 1、IT技术 0），库内搜索「数学」返回 4 条，知识库搜索「IT」命中 IT技术，进入文件夹与图片预览（2322×3370 原图），`表.pdf` 的 `preview_url` iframe 正常渲染，TXT 走 `open-txt` iframe；切到宽屏（700px）时面板卸载、iframe 还原，回到 360px 重新挂载并保留状态；乐享授权 iframe 出现后提示条显示且 iframe 高度 654px（360 视口内完整显示 Logo/微信登录/其他登录方式）。截图：`/tmp/mob-ima-new.png`、`/tmp/mob-ima-kb.png`、`/tmp/mob-ima-img.png`、`/tmp/mob-ima-pdf.png`、`/tmp/mob-lex-auth.png`。
+- **限制与说明**：ima 面板只覆盖知识库浏览、搜索与只读预览，不包含 ima 聊天/上传/编辑；原生面板依赖 ima 扩展 API 的应用层密钥机制（`window.wb.extensions.invoke`），因此手机 WebView 复用 WorkBuddy 已登录的 ima 授权；乐享微信登录深链需实体微信客户端，提示仅引导使用页内其他登录方式（说明文案已确认在移动登录页可见）。桌面模式不受影响。部署：root 执行 `bash scripts/p1-hotfix-deploy.sh`。
+
+## 28. PC 普通浏览器下 ima / 乐享内嵌应用修复（2026-12-28）
+
+- **现象**：用户在 PC 浏览器打开 fnOS 桌面中的 WorkBuddy Web 后，「发现 → ima」显示「出错了 / 重试」（ima 远端页的错误态），「发现 → 乐享知识库」授权 iframe 停在登录页/二维码页；同一台机器用 WorkBuddy 桌面自带 Chromium（UA 含 `WorkBuddy/5.11.8`）打开时 ima 正常。
+- **根因**：
+  1. `ima.qq.com/open-wikis` 的主包按 `navigator.userAgent` 选择宿主桥：仅 `/workbuddy|learnbuddy/i.test(navigator.userAgent)` 时动态加载 `WorkBuddyBridge`（`lib-*.js`），否则加载占位实现。fnOS「WorkBuddy 桌面」的 Chromium 由 `fpk/base/cmd/main` 启动时附带 `--user-agent=... WorkBuddy/5.11.8 ...`；普通 PC 浏览器 UA 不含该标识，无法通过宿主桥拿到 daemon 的 ima 授权（`extensions.invoke('ima','authStatus')` 已 `authed`），只能走远端自己的登录流程，在普通 WebView/浏览器中出现登录页或错误态。`_host=workbuddy` 参数也不能改变 import 分支。
+  2. 乐享授权 iframe 在 Web 模式由 `AuthGuide` 以 `<iframe>` 渲染；PC 浏览器中 OAuth 页面可能停在登录页或重定向后空白，而 §27 的提示条只覆盖窄屏（<600px）。
+- **实现（`fpk/patched/app/adapter/shim.js`）**：
+  - `installMobileImaPanel()`：启用条件由 `innerWidth < 600` 改为 `innerWidth < 600 || !/workbuddy|learnbuddy/i.test(navigator.userAgent)`；非 WorkBuddy UA 在任意宽度都会隐藏官方 iframe（`.wb-ima-m-host iframe.ima-library-view__iframe{display:none}`）并挂载原生面板，桌面宽度下用 `@media (min-width:600px)` 把面板宽度限制为 760px 居中；WorkBuddy 桌面自带 Chromium 在宽屏下仍使用官方 iframe。
+  - `installMobileLexiangHint()`：提示条对宽度不再设门槛；手机宽度使用原提示（微信深链不可用时改用手机号/腾讯统一身份或电脑端授权）+「刷新授权页」；PC 宽度提示在下方完成授权（微信扫码等），并提供「新窗口打开授权页」（`window.open(frame.src, '_blank', 'noopener,noreferrer')`，授权完成后主窗口轮询 `connectorOauthStatus` 自动连接）与「刷新授权页」；`.wb-lexiang-m-host` 保持 iframe `flex:1;height:auto;min-height:0`，PC 下提示条最大 760px 居中。
+- **验证**：普通 UA（HeadlessChrome/154，`/tmp/pc-harness.mjs` 控制口 9335、CDP 9223，拦截 `/_wb/shim.js` 注入本地 shim）：1440×900 打开 发现 → ima：`.wb-ima-m` 挂载、官方 iframe 隐藏、知识库分组（even的知识库 30646、小苹果错题本 21、股票 1、IT技术 0）显示、进入「even的知识库」列出文件夹/Excel/Markdown/Word、md 文件文本预览正常；360×800：布局与移动端一致无横向溢出。乐享：1440 点击「立即前往授权」后容器加 `wb-lexiang-m-host`、提示条 760×92 含两个按钮、iframe 自适应 768px；360 下提示条切换为窄屏文案（仅刷新按钮）、iframe 590px。`node --check` 通过。
+- **说明**：普通浏览器中 ima 仍使用 WorkBuddy 宿主已登录的 ima 授权，不再依赖远端页登录；乐享授权完成后会自动连接。部署：root 执行 `bash scripts/p1-hotfix-deploy.sh`。
+
+## 29. Web 模式 Bash 沙箱不可用：CLI 自启 sandbox-center（2026-12-28）
+
+- **现象**：Web 模式（无 Electron 主进程）下交互会话的 Bash 工具全部失败，报 `SandboxError 0xFFFFF826 ... center 规则快照不可用（--uid 未传或 center 从未可达且无缓存）——拒绝执行（fail-closed）`；后台自动化会话（跳过沙箱）正常。
+- **根因**：桌面模式的 sandbox-center 由 Electron 主进程启动（`runtime/main/main-bootstrap.js` 的 `startSandboxCenterStep` → `host-power-events.js` 的 `SandboxCenterProcessService`）；Web 模式 daemon 链（`adapter/server.mjs` → `daemon-entry.cjs` → `daemon-app-server-entry.js` → `daemon-app-server-main.js` → `daemon-bootstrap.js`）没有任何 sandbox-center 启动代码，也不注入 `SANDBOX_CENTER_*` 环境。同时 daemon 拉起的 CLI 子进程固定带 `CODEBUDDY_HOST=workbuddy-desktop`（`sidecar-manager.js` 的 `buildAgentCliRuntimeEnv` / `server.js` 的 `buildWorkbuddyHarnessProcessEnv`），CLI 的 `resolveStartMode()` 因此在没有环境覆盖时默认 `connect-only`（只连不拉），连不到 center 时直接 fail-closed。
+- **修复**：
+  1. `adapter/server.mjs` 在 spawn daemon 的 `childEnv` 注入 `CODEBUDDY_SANDBOX_CENTER_START_MODE=spawn-if-missing`（已有同名环境变量时尊重原值）。
+  2. 新增 `scripts/patch_runtime_sandbox_center.py`：在 `runtime/main/sidecar-manager.js` 的 `buildAgentCliRuntimeEnv`（`copyProcessEnv(a,s,[...W,`SANDBOX_CENTER_IPC_ADDRESS`,`OTEL_LOG_RAW_API_BODIES`])`）与 `runtime/main/server.js` 的 `buildWorkbuddyHarnessProcessEnv` 环境复制列表中补上 `CODEBUDDY_SANDBOX_CENTER_START_MODE`，把 daemon 的启动模式透传给 CLI / 本地 harness 会话；锚点缺失或重复时退出 2，重复执行幂等。
+  3. `scripts/build-fpk.sh`、`scripts/p1-hotfix-deploy.sh` 接入补丁脚本并备份/回收 `runtime/main/sidecar-manager.js`、`server.js` 属主；`tests/adapter/selftest_adapter_p1.sh` 增加补丁/幂等/错误路径断言。
+- **效果与验证**：CLI 收到 `spawn-if-missing` 后，在首次需要沙箱时由自身 `resolveRuntimeContext()` 取已登录账号 uid，按进程 pid 的 epoch 地址（`/tmp/workbuddy-sandbox-center-<appHomeHash>-<pid>.sock`）自启 `cli/vendor/sandbox/5.11.8/sandbox-center`，使用与独立 CLI 模式相同的机制，不依赖 Electron 主进程或桌面 `sandbox-center`。验证：补丁脚本在运行时副本上通过、`node --check` 通过、`buildAgentCliRuntimeEnv` 输出含 `CODEBUDDY_SANDBOX_CENTER_START_MODE=spawn-if-missing`；沙箱二进制以临时目录 + 合法 epoch 地址启动成功并生成 socket（随启随停，已清理）；`bash tests/adapter/selftest_adapter_p1.sh` 通过。线上生效需 root 执行 `bash scripts/p1-hotfix-deploy.sh` 重启应用后，在交互会话里跑一条 Bash 命令确认（会自建 sandbox-center 进程与 socket）。
+- **已知边界**：每个 CLI 进程按自身 pid 启动独立 center（与独立 CLI 模式一致，资源占用随 CLI 进程数增长）；若设计需要 daemon 级共享 center，可在后续改为由 adapter/daemon 统一拉起并用 `SANDBOX_CENTER_IPC_ADDRESS` + uid 注入（已在 §30 实现）。
+
+## 30. Web 模式 sandbox-center 改为 daemon 级共享（与桌面同构，2026-12-28）
+
+> 注：本节注入方案部署后未能拉起 center，已由 §31 改为启用 server.js 内置装配并清理旧注入。
+
+- **目标**：Web 模式不再依赖每个 CLI 进程各自拉起 center，而是由 daemon 启动链复用桌面同款 `host-power-events.js` 的 `createSandboxCenterProcessService` 启动单例 center；把 `SANDBOX_CENTER_IPC_ADDRESS`、`SANDBOX_CENTER_UID` 注入 daemon 环境并透传给 CLI，登录态变化时重启/停止，daemon 退出时清理；`CODEBUDDY_SANDBOX_CENTER_START_MODE` 透传保留为兜底。
+- **实现**（扩展 `scripts/patch_runtime_sandbox_center.py`）：
+  1. 在 `runtime/main/daemon-app-server-main.js` 的 CellJS 容器创建后（`let I=he.t(Te,{database:F,getColorScheme:()=>C.window.getColorScheme()});`）注入装配：`createSandboxCenterProcessService({getCurrentUid:()=>I.authService?.getAccount?.()?.uid, resolveAppHome:f.c, resolveConfigDir:f.c, logger})`（`f.c` 即 `getWorkbuddyConfigDir`，与桌面 `main-bootstrap.js` 的 `startSandboxCenterStep` 一致）；订阅 `I.authService.onStateChanged` 与 `I.productManager.onDidChange` 重新 `syncNow()`；`sync` 时按当前 uid 写入/清除 `process.env.SANDBOX_CENTER_UID`，service 内部的 `ensureSandboxCenterEpochAddress` 会把 `SANDBOX_CENTER_IPC_ADDRESS` 写入 daemon 环境，daemon 后续拉起的 CLI、本地 harness、sandbox-cli 均沿用同一地址。
+  2. 在 `stopDaemonServices` 的 `D.hostPowerEvents?.dispose()` 之后 `await Promise.resolve(D.sandboxCenter?.dispose?.())`，停止 center、清除 epoch 标记并取消订阅。
+  3. 环境透传同步补齐：`sidecar-manager.js` 的 `buildAgentCliRuntimeEnv` / `buildCliEnvFromResolved` 与 `server.js` 的 `buildWorkbuddyHarnessProcessEnv` 把 `SANDBOX_CENTER_IPC_ADDRESS`、`SANDBOX_CENTER_UID`、`CODEBUDDY_SANDBOX_CENTER_START_MODE` 一并透传给 CLI / harness / CLI sidecar。
+  4. `scripts/p1-hotfix-deploy.sh` 备份并回收 `runtime/main/daemon-app-server-main.js` 属主；`tests/adapter/selftest_adapter_p1.sh` 增加装配/订阅/清理断言与缺锚点失败路径。
+- **效果**：Web daemon 启动后（已登录）常驻一个 sandbox-center（`cli/vendor/sandbox/5.11.8/sandbox-center`，socket 为 `daemon pid` 的 epoch 地址）；登录/登出/切换账号时 `onStateChanged` 触发 sync 重启或停止；未登录时不启动，登录后自动拉起；daemon 退出时停 center 并清理 socket/epoch 标记。与桌面相比未传 `approvalServerFactory`（Web 无审批 UI）与 Windows `assignToAppLifetimeJob`；`resolveManagedDetectionEnabled` 未传，走 `settings.json` 的 `sensitiveProtection.enabled` 默认值。
+- **验证**：补丁在运行时副本上通过且幂等、`node --check` 通过；隔离测试 `createSandboxCenterProcessService`（uid=当前用户字符串、临时 appHome/configDir）成功拉起 sandbox-center 并生成 socket，`dispose()` 后 socket 清理；`bash tests/adapter/selftest_adapter_p1.sh` 通过。线上生效需 root 执行 `bash scripts/p1-hotfix-deploy.sh` 重启应用后，在交互会话里跑一条 Bash 命令确认。
+
+## 31. daemon 级共享 sandbox-center 改走 server.js 内置装配（2026-12-28）
+
+- **现象与排查**：§30 部署 `37a0e10` 后（用户已执行 `p1-hotfix-deploy.sh`），`_wb/health` 正常、补丁标记齐全，但无 `sandbox-center` 进程与 socket，`adapter.log` 无 `SandboxCenter` 记录。源码中 `runtime/main/server.js` 本身已有 `assembleSandboxCenterHost()`，`bootstrapWorkbuddyAppServer` 仅在 `assembleSandboxCenter === true` 时调用它；而 daemon 调用链 `daemon-app-server-main.js → daemon-bootstrap.js（bootstrapDaemon 包装）→ server.js` 的包装层没有接收或透传该选项，所以 daemon 模式一直未启用该内置装配。
+- **修复**：
+  1. `scripts/patch_runtime_sandbox_center.py` 改为：在 `runtime/main/daemon-bootstrap.js` 的 `Z=await y.t({celljs:e,resolveHarnessRuntimeAssetPath:...})` 参数中增加 `assembleSandboxCenter`（值为 `process.env.WORKBUDDY_WEB_SHARED_CENTER` 与字符串 `1` 的严格比较结果）；保留 `sidecar-manager.js` / `server.js` 的环境白名单透传；清理 §30 写进 `daemon-app-server-main.js` 的 IIFE 与 dispose 改动，避免重复装配。补丁对运行时副本幂等。
+  2. `fpk/patched/app/adapter/server.mjs` 的 daemon `childEnv` 增加 `WORKBUDDY_WEB_SHARED_CENTER: '1'`。
+  3. `scripts/p1-hotfix-deploy.sh` 增加备份并回收 `runtime/main/daemon-bootstrap.js` 属主。
+- **效果**：Web daemon 启动链经 `bootstrapDaemon` 传入 `assembleSandboxCenter:true` 后，`server.js` 内置的 `assembleSandboxCenterHost` 用 `authenticationManager.currentSessionSubject` 里的 `account.uid` 启动单例 center，并订阅该 subject 的后续变化；`ensureSandboxCenterEpochAddress` 把 `SANDBOX_CENTER_IPC_ADDRESS` 写入 daemon 环境，CLI 子进程沿用同一 socket。旧的自写 uid 订阅装配被移除。
+- **验证**：运行时副本补丁首次清理旧注入并打上 bootstrap 锚点、二次幂等；四个被改 JS `node --check` 通过；`bash tests/adapter/selftest_adapter_p1.sh` 通过（新增内置装配断言与旧注入清理断言）。线上生效待 root 重新执行部署并在交互会话验证 Bash。
+- **已知边界**：内置装配未订阅 `productManager` 配置变更（`settings.json` 自身变化仍由 service 的文件 watcher 触发 sync）；Web 模式未传 `approvalServerFactory`。
