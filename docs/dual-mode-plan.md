@@ -611,3 +611,17 @@ bash scripts/build-fpk.sh --electron-root /opt/WorkBuddy \
 - **效果**：Web daemon 启动链经 `bootstrapDaemon` 传入 `assembleSandboxCenter:true` 后，`server.js` 内置的 `assembleSandboxCenterHost` 用 `authenticationManager.currentSessionSubject` 里的 `account.uid` 启动单例 center，并订阅该 subject 的后续变化；`ensureSandboxCenterEpochAddress` 把 `SANDBOX_CENTER_IPC_ADDRESS` 写入 daemon 环境，CLI 子进程沿用同一 socket。旧的自写 uid 订阅装配被移除。
 - **验证**：运行时副本补丁首次清理旧注入并打上 bootstrap 锚点、二次幂等；四个被改 JS `node --check` 通过；`bash tests/adapter/selftest_adapter_p1.sh` 通过（新增内置装配断言与旧注入清理断言）。线上生效待 root 重新执行部署并在交互会话验证 Bash。
 - **已知边界**：内置装配未订阅 `productManager` 配置变更（`settings.json` 自身变化仍由 service 的文件 watcher 触发 sync）；Web 模式未传 `approvalServerFactory`。
+
+## 32. gateway 后端自愈：health 探测 + 自动重启后端（2027-01-01）
+
+- **现象**：2027-01-01 08:48 起 WorkBuddy 页面不可用，但 28471 仍在监听、`/_wb/health` 返回 `ok:true`（mode=web, phase=ready）。`ps` 显示 daemon（2192669）与 adapter（28472）已消失，gateway（2192531）存活；会话日志在 08:48 报 `connect ECONNREFUSED ... workbuddy-pac-2192669-*.sock`。App Center 只检查 `service_port`（manifest `checkport=true`），不会发现后端已死，服务处于「静默不可用」。
+- **修复**（`fpk/patched/app/gateway/server.mjs`）：
+  1. `probeBackend()`：TCP 连接当前模式上游（web 为 `cfg.web`，desktop 为 `cfg.desktop`），超时 `WB_GATEWAY_PROBE_TIMEOUT_MS`（默认 1000ms）。
+  2. `refreshBackendHealth(mode, reason)`：探测结果写入 `backendWatch`（up/down）；不可达时调用 `requestHeal()`。
+  3. `requestHeal()`：与状态页按钮同一入口，`spawn(controlCmd, ['set-mode', mode])` 重启当前模式后端；`controlJob` 运行中、切换阶段（`mode-state.json` 的 switching）、无 `--control-cmd` 时不触发；失败退避 30s 起指数增长至 300s，探测成功后清零。
+  4. 后台看门狗：`server.listen` 后每 `WB_GATEWAY_WATCHDOG_INTERVAL_MS`（默认 20000ms）执行一次 `watchdogTick()`（模式无效/切换阶段跳过）。
+  5. `/_wb/health` 改为 async：新增 `backend` 字段（`up|down|unknown`）；后端不可达时 `ready=false`，但 HTTP 仍回 200（避免 App Center 判 APP_CRASH 清图标），每次健康探测同时触发一次自愈评估。
+- **效果**：后端死亡后最迟约 20s 由 gateway 自动调用 `cmd/main set-mode <当前模式>` 重启 adapter/daemon（桌面模式为 KasmVNC/Electron）；`/_wb/health` 期间呈 `backend:"down", ready:false, ok:true`，恢复后 `backend:"up", ready:true`。
+- **验证**：`node --check` 通过；`bash tests/gateway/selftest_gateway.sh` 通过（新增 §9：上游指向无人监听端口 → health 报 down/false 且 stub 收到 `set-mode web`；上游恢复后报 up/true 且不再触发自愈）。
+- **部署**：需要 root 执行 `bash scripts/gateway-hotfix-deploy.sh`（备份并替换 `gateway/server.mjs`，`appcenter-cli stop/start workbuddy`）。**会重启应用并中断正在运行的会话/批处理**，应在 v5-B 批次等长任务结束后再执行。
+- **边界**：自愈复用原有 `cmd/main` 生命周期；若 `cmd/main` 自身引导失败（预检/端口占用），看门狗会按退避重试并受 `controlJob` 保护；仅探测 TCP 可达，不验证 adapter 内部会话是否正常。

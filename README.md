@@ -121,6 +121,8 @@ curl -s http://127.0.0.1:28471/_wb/health
 
 浏览器打开 `http://<NAS_IP>:28471/<令牌>/`（安装后飞牛桌面图标会自动携带令牌）。
 
+`/_wb/health` 的 `backend` 字段是当前模式上游（Web 适配器 28472 / 桌面 KasmVNC 16080）的实时探测结果（`up|down|unknown`）。gateway 每 20 秒探测一次上游；不可达时自动调用 `cmd/main set-mode <当前模式>` 重启后端（带 30s→300s 退避，恢复后清零），期间 `ready=false` 但 HTTP 仍回 200（避免 App Center 判 APP_CRASH 清图标）。
+
 双模式（Web + 桌面）在同一端口由常驻 gateway 分发：Web 模式访问 `http://<NAS_IP>:28471/<令牌>/`；桌面模式访问 `http://<NAS_IP>:28471/<令牌>/desktop/`。非当前模式的入口会自动 302 到当前模式入口：Web 模式访问 `/desktop/` → `/<令牌>/`，桌面模式访问 `/<令牌>/` 等 Web 路径 → `/<令牌>/desktop/`（fnOS 应用中心的「WorkBuddy」与「WorkBuddy 桌面」两个图标都可能只带根路径，桌面模式下点任一图标都会进入桌面入口）。
 
 ```bash

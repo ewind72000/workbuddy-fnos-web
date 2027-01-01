@@ -18,11 +18,13 @@ TOKEN="selftest-gateway-token-0001"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/wb-gateway-selftest.XXXXXX")"
 GW_PID=""
 MOCK_PID=""
+RECOVER_PID=""
 
 cleanup() {
     set +e
     [ -n "$GW_PID" ] && kill "$GW_PID" 2>/dev/null
     [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null
+    [ -n "$RECOVER_PID" ] && kill "$RECOVER_PID" 2>/dev/null
     wait 2>/dev/null
     rm -rf "$TMP"
 }
@@ -287,5 +289,43 @@ start_gateway ""
 req GET "/$TOKEN/_wb/panel" 200
 body_has "未配置控制入口"
 body_has "cmd/main set-mode"
+
+echo "[9] backend watchdog: dead upstream triggers self-heal, health reports backend"
+kill "$GW_PID" 2>/dev/null; wait "$GW_PID" 2>/dev/null || true; GW_PID=""
+DOWN_PORT="$(free_port)"
+: > "$STUB_LOG"
+printf 'web' > "$MODE_FILE"
+printf '{"phase":"ready","mode":"web","reason":""}\n' > "$STATE_FILE"
+# 后端（--web-target）指向无人监听的端口：health 应显示 backend=down 并经 cmd/main set-mode 自愈
+export WB_GATEWAY_WATCHDOG_INTERVAL_MS=150
+export WB_GATEWAY_PROBE_TIMEOUT_MS=150
+export WB_GATEWAY_HEAL_BASE_COOLDOWN_MS=200
+start_gateway "--control-cmd $TMP/stub-main --web-target 127.0.0.1:$DOWN_PORT"
+for _ in $(seq 1 50); do
+    grep -qx "set-mode web" "$STUB_LOG" && break
+    sleep 0.1
+done
+grep -qx "set-mode web" "$STUB_LOG" || fail "后端不可达时未调用 cmd/main set-mode web"
+req GET "/_wb/health" 200
+[ "$(json_get backend)" = "down" ] || fail "health backend 应为 down"
+[ "$(json_get ready)" = "false" ] || fail "后端不可达时 health ready 应为 false"
+[ "$(json_get ok)" = "true" ] || fail "后端不可达时 health 仍应 200/ok=true"
+# 上游恢复后 backend=up、ready=true，且不再触发自愈
+"$NODE" -e 'require("node:http").createServer((q,s)=>{s.writeHead(200);s.end("ok")}).listen(Number(process.argv[1]),"127.0.0.1")' "$DOWN_PORT" &
+RECOVER_PID=$!
+for _ in $(seq 1 50); do
+    req GET "/_wb/health" 200
+    [ "$(json_get backend)" = "up" ] && break
+    sleep 0.1
+done
+[ "$(json_get backend)" = "up" ] || fail "上游恢复后 health backend 应为 up"
+[ "$(json_get ready)" = "true" ] || fail "上游恢复后 health ready 应为 true"
+before_count="$(grep -c "set-mode web" "$STUB_LOG" || true)"
+sleep 0.5
+req GET "/_wb/health" 200
+after_count="$(grep -c "set-mode web" "$STUB_LOG" || true)"
+[ "$before_count" = "$after_count" ] || fail "上游恢复后不应继续触发自愈（before=$before_count after=$after_count）"
+unset WB_GATEWAY_WATCHDOG_INTERVAL_MS WB_GATEWAY_PROBE_TIMEOUT_MS WB_GATEWAY_HEAL_BASE_COOLDOWN_MS
+kill "$RECOVER_PID" 2>/dev/null; wait "$RECOVER_PID" 2>/dev/null || true; RECOVER_PID=""
 
 echo "全部通过（gateway mock 测试）"

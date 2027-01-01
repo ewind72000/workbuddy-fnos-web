@@ -163,6 +163,100 @@ function currentState() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 后端自愈：gateway 常驻，而 adapter/daemon（或桌面 KasmVNC）可能先死；App Center 只
+// 看 28471 端口（checkport），不会发现。这里定期探测当前模式的上游，失败时带退避调用
+// cmd/main set-mode <当前模式> 重启后端（与状态页按钮同一固定入口），恢复后清零退避。
+const WATCHDOG_INTERVAL_MS = envMs('WB_GATEWAY_WATCHDOG_INTERVAL_MS', 20000);
+const WATCHDOG_PROBE_TIMEOUT_MS = envMs('WB_GATEWAY_PROBE_TIMEOUT_MS', 1000);
+const WATCHDOG_BASE_COOLDOWN_MS = envMs('WB_GATEWAY_HEAL_BASE_COOLDOWN_MS', 30000);
+const WATCHDOG_MAX_COOLDOWN_MS = envMs('WB_GATEWAY_HEAL_MAX_COOLDOWN_MS', 300000);
+const backendWatch = {
+    status: 'unknown', // unknown | up | down
+    lastProbeAt: 0,
+    healAttempts: 0,
+    lastHealAt: 0,
+};
+let watchdogTimer = null;
+let watchdogBusy = false;
+
+function envMs(name, fallback) {
+    const value = Number(process.env[name]);
+    return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function backendTarget(mode) {
+    return mode === 'desktop' ? cfg.desktop : cfg.web;
+}
+
+function probeBackend(target, timeoutMs) {
+    return new Promise((resolve) => {
+        const socket = net.connect({ host: target.host, port: target.port });
+        let settled = false;
+        const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            socket.destroy();
+            resolve(ok);
+        };
+        socket.setTimeout(timeoutMs, () => finish(false));
+        socket.once('connect', () => finish(true));
+        socket.once('error', () => finish(false));
+    });
+}
+
+function healCooldownMs() {
+    const exp = Math.max(0, Math.min(backendWatch.healAttempts - 1, 8));
+    return Math.min(WATCHDOG_BASE_COOLDOWN_MS * 2 ** exp, WATCHDOG_MAX_COOLDOWN_MS);
+}
+
+// 探测失败后的自愈：调用同一入口 cmd/main set-mode <当前模式> 重启后端。
+function requestHeal(mode, reason) {
+    if (!controlCmd) return false;
+    const state = currentState();
+    if (state && state.switching) return false;
+    if (controlJob && controlJob.running) return false;
+    const now = Date.now();
+    if (backendWatch.healAttempts > 0 && now - backendWatch.lastHealAt < healCooldownMs()) return false;
+    backendWatch.healAttempts += 1;
+    backendWatch.lastHealAt = now;
+    log(`self-heal: backend ${mode} unreachable (${reason}); run set-mode ${mode} (attempt ${backendWatch.healAttempts})`);
+    startControl(mode);
+    return true;
+}
+
+async function refreshBackendHealth(mode, reason) {
+    const up = await probeBackend(backendTarget(mode), WATCHDOG_PROBE_TIMEOUT_MS);
+    backendWatch.lastProbeAt = Date.now();
+    if (up) {
+        if (backendWatch.status === 'down') log(`self-heal: backend ${mode} recovered`);
+        backendWatch.status = 'up';
+        backendWatch.healAttempts = 0;
+    } else {
+        if (backendWatch.status !== 'down') log(`self-heal: backend ${mode} probe failed`);
+        backendWatch.status = 'down';
+        requestHeal(mode, reason);
+    }
+    return up;
+}
+
+function watchdogTick() {
+    if (watchdogBusy || !controlCmd) return;
+    const mode = currentMode();
+    if (mode === null) return;
+    const state = currentState();
+    if (state && state.switching) return;
+    watchdogBusy = true;
+    refreshBackendHealth(mode, 'watchdog').catch(() => {}).finally(() => { watchdogBusy = false; });
+}
+
+function startWatchdog() {
+    if (!controlCmd || watchdogTimer || WATCHDOG_INTERVAL_MS <= 0) return;
+    watchdogTimer = setInterval(watchdogTick, WATCHDOG_INTERVAL_MS);
+    if (watchdogTimer.unref) watchdogTimer.unref();
+    log(`backend watchdog: probe every ${WATCHDOG_INTERVAL_MS}ms (timeout ${WATCHDOG_PROBE_TIMEOUT_MS}ms, heal cooldown ${WATCHDOG_BASE_COOLDOWN_MS}ms..${WATCHDOG_MAX_COOLDOWN_MS}ms)`);
+}
+
 function panelRoute(pathname) {
     return pathname === '/_wb/panel' || tokenInPath(pathname) === '_wb/panel';
 }
@@ -641,6 +735,36 @@ function proxyUpgrade(req, socket, head, target, upstreamPath) {
     upstream.setTimeout(0);
 }
 
+// 健康探测：模式可用即 200（切换/后端故障也不能回 503，否则 App Center 判 APP_CRASH 清图标）；
+// ready 反映当前模式后端是否可达，后端不可达时顺手触发自愈（见 requestHeal）。
+async function handleHealth(res) {
+    const mode = currentMode();
+    const state = currentState();
+    const switching = Boolean(state && state.switching);
+    const healthy = mode !== null;
+    let backend = 'unknown';
+    if (healthy && !switching) {
+        const up = await refreshBackendHealth(mode, 'health');
+        backend = up ? 'up' : 'down';
+    }
+    const ready = healthy && !switching && backend !== 'down';
+    const body = JSON.stringify({
+        ok: healthy,
+        service: 'workbuddy-gateway',
+        ready,
+        mode: mode || 'invalid',
+        phase: state ? state.phase : 'ready',
+        switching,
+        backend,
+    });
+    res.writeHead(healthy ? 200 : 503, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-store',
+    });
+    res.end(body);
+}
+
 const server = http.createServer((req, res) => {
     let url;
     try {
@@ -651,26 +775,11 @@ const server = http.createServer((req, res) => {
     }
 
     if (url.pathname === '/_wb/health' && req.method === 'GET') {
-        const mode = currentMode();
-        const state = currentState();
-        const switching = Boolean(state && state.switching);
-        const ready = mode !== null && !switching;
-        // 模式切换途中进程仍存活，健康探测必须回 200，否则 App Center 会判 APP_CRASH 并清掉桌面图标
-        const healthy = mode !== null;
-        const body = JSON.stringify({
-            ok: healthy,
-            service: 'workbuddy-gateway',
-            ready,
-            mode: mode || 'invalid',
-            phase: state ? state.phase : 'ready',
-            switching,
+        handleHealth(res).catch((err) => {
+            log(`health handler error: ${err && err.message ? err.message : err}`);
+            if (!res.headersSent) writeText(res, 500, 'health error');
+            else try { res.destroy(); } catch {}
         });
-        res.writeHead(healthy ? 200 : 503, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Content-Length': Buffer.byteLength(body),
-            'Cache-Control': 'no-store',
-        });
-        res.end(body);
         return;
     }
 
@@ -824,6 +933,7 @@ function disconnectSocket(socket) {
 
 server.listen(cfg.port, cfg.bind, () => {
     log(`listening on ${cfg.bind}:${cfg.port} (web=${cfg.web.host}:${cfg.web.port}, desktop=${cfg.desktop.host}:${cfg.desktop.port})`);
+    startWatchdog();
 });
 
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
